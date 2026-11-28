@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-11-26-custom-lines';
+const BUILD_VERSION = '2026-11-28-system-value';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -7031,11 +7031,15 @@ app.get('/api/contracts', requireAuth, authorizeRoles('admin', 'branch_manager',
     const e = db.prepare(`
       SELECT COUNT(e.purchase_id) AS n, COALESCE(SUM(e.list_total_estimate), 0) AS total,
              SUM(CASE WHEN e.purchase_id IS NOT NULL AND (e.estimate_complete = 0 OR e.list_total_estimate IS NULL) THEN 1 ELSE 0 END) AS incomplete,
-             COALESCE(SUM(CASE WHEN p.price > 0 THEN p.price ELSE COALESCE(e.list_total_estimate, 0) END), 0) AS value
+             COALESCE(SUM(CASE WHEN p.price > 0 THEN p.price ELSE 0 END), 0) AS paid,
+             SUM(CASE WHEN e.list_total_estimate IS NULL THEN 1 ELSE 0 END) AS no_value
       FROM purchases p LEFT JOIN purchase_estimates e ON e.purchase_id = p.id
       WHERE ${where}
     `).get(...params);
-    estimateSummary = { estimate_total: e.total, estimate_count: e.n, estimate_incomplete: e.incomplete || 0, value_total: e.value };
+    // Owner 2026-11-28: the value is the system's estimate only; the typed
+    // amount (often just the deposit) is shown beside it as «المقدم / المكتوب».
+    estimateSummary = { estimate_total: e.total, estimate_count: e.n, estimate_incomplete: e.incomplete || 0,
+      value_total: e.total, paid_total: e.paid, no_value: e.no_value || 0 };
   }
 
   return res.json({
@@ -9071,8 +9075,8 @@ app.get('/api/admin/sales-value', requireAuth, requireRole('admin'), (req, res) 
            COALESCE(SUM(e.list_total_estimate), 0) AS estimate_total,
            SUM(CASE WHEN e.list_total_estimate IS NOT NULL THEN 1 ELSE 0 END) AS estimate_count,
            SUM(CASE WHEN e.purchase_id IS NOT NULL AND (e.estimate_complete = 0 OR e.list_total_estimate IS NULL) THEN 1 ELSE 0 END) AS estimate_incomplete,
-           COALESCE(SUM(CASE WHEN p.price > 0 THEN p.price ELSE COALESCE(e.list_total_estimate, 0) END), 0) AS value_total,
-           SUM(CASE WHEN NOT (p.price > 0) AND e.list_total_estimate IS NULL THEN 1 ELSE 0 END) AS no_value
+           COALESCE(SUM(e.list_total_estimate), 0) AS value_total,
+           SUM(CASE WHEN e.list_total_estimate IS NULL THEN 1 ELSE 0 END) AS no_value
     FROM purchases p
     LEFT JOIN purchase_estimates e ON e.purchase_id = p.id
     LEFT JOIN lead_profiles lp ON lp.user_id = p.user_id
@@ -9089,11 +9093,11 @@ app.get('/api/admin/sales-value', requireAuth, requireRole('admin'), (req, res) 
   const who = honest.sellers(db);
   const noRep = (r) => r.rep == null || String(r.rep).trim() === '';
   const { rows: repRows, hidden } = honest.hideStopped(byRep, { ...who, shown: (n) => n == null || String(n).trim() === '' || who.shown(n) },
-    (r) => (noRep(r) ? null : r.rep), { contracts: (r) => r.contracts, value_total: (r) => r.value_total });
+    (r) => (noRep(r) ? null : r.rep), { contracts: (r) => r.contracts, value_total: (r) => r.value_total, paid_total: (r) => r.paid_total });
   return res.json({
     from, to, timezone: CAIRO_TZ, currency: 'EGP', approximate: true,
     totals, by_branch: byBranch, by_rep: repRows, by_campaign: byCampaign,
-    ...(hidden.rows ? { stopped_sales: { contracts: hidden.contracts, value_total: hidden.value_total, removed: hidden.removed } } : {}),
+    ...(hidden.rows ? { stopped_sales: { contracts: hidden.contracts, value_total: hidden.value_total, paid_total: hidden.paid_total, removed: hidden.removed } } : {}),
   });
 });
 
@@ -9102,8 +9106,8 @@ app.get('/api/admin/sales-value', requireAuth, requireRole('admin'), (req, res) 
 // «من الإعلان للبيعة» (2026-11-22): one CAIRO week (Saturday → Friday, the one
 // holding `week`; default this week, up to today) per ad source and per
 // branch: كلّموا → سابوا رقم → اختاروا فرع / قالوا جايين → زاروا → اشتروا, the
-// contracts and their value (paid when typed, else the list estimate —
-// «تقريبي»). Each step counts PEOPLE; walk-ins who never chatted are their own
+// contracts and their value (the system's list estimate only — «تقريبي»;
+// the typed amount apart as `paid`, owner 2026-11-28). Each step counts PEOPLE; walk-ins who never chatted are their own
 // row («زيارة مباشرة»), never a campaign. What each step counts, the walk-in
 // marker and the two views are in services/honestNumbers.js:
 //   mode=period (default) — what happened this week, each step by its own day;

@@ -26,8 +26,10 @@
 //   • Steps: chats (any chat event) → phone (his FIRST chat phone) → branch /
 //     coming (a chat branch_selected or visit_planned) → visited (a check-in,
 //     or for visits before check-ins existed the first visit lead_visits kept)
-//     → bought (a contract). Value = the paid amount when typed, else the
-//     admin-only list estimate (purchase_estimates) — «تقريبي».
+//     → bought (a contract). Value = the SYSTEM's estimate only: the
+//     admin-only list estimate (purchase_estimates) — «تقريبي» (owner
+//     2026-11-28). The typed amount (purchases.price, often only the deposit)
+//     never makes the value; it is summed apart as `paid` («المقدم / المكتوب»).
 //   • Two views of one table:
 //       period — what happened in the range: each step by its OWN date. The
 //                steps are different people, so they are counts only (no %).
@@ -153,7 +155,7 @@ module.exports = function makeHonestNumbers({ cairoDay, cairoDayBoundsSql, sqlUt
       const est  = r.estimate != null ? Number(r.estimate) : null;
       return { id: r.id, user_id: r.user_id, branch: nb(r.branch), day: dayOf(r.created_at), rep: r.rep ?? null,
         paid: paid || 0,
-        value: paid != null ? paid : (est != null ? est : 0), approx: paid == null && est != null, no_value: paid == null && est == null };
+        value: est != null ? est : 0, approx: est != null, no_value: est == null };
     });
     visits.sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
     return { chatFirst, source, firstChatPhone, branchSteps, visits, purchases };
@@ -186,8 +188,8 @@ module.exports = function makeHonestNumbers({ cairoDay, cairoDayBoundsSql, sqlUt
     const groups = new Map();
     const g = (k) => {
       if (!groups.has(k)) groups.set(k, { key: k, chats: new Set(), phones: new Set(), branch: new Set(), visited: new Set(),
-        bought: new Set(), contracts: 0, value: 0, approx: 0, no_value: 0,
-        walkin_visited: new Set(), walkin_bought: new Set(), walkin_contracts: 0, walkin_value: 0, walkin_approx: 0 });
+        bought: new Set(), contracts: 0, value: 0, paid: 0, approx: 0, no_value: 0,
+        walkin_visited: new Set(), walkin_bought: new Set(), walkin_contracts: 0, walkin_value: 0, walkin_paid: 0, walkin_approx: 0 });
       return groups.get(k);
     };
     const isChat = (uid) => facts.chatFirst.has(uid);
@@ -262,12 +264,12 @@ module.exports = function makeHonestNumbers({ cairoDay, cairoDayBoundsSql, sqlUt
         : groupBy === 'source' ? sourceKey(facts, p.user_id) : 'all';
       const row = g(k);
       if (groupBy === 'branch' && !chat) {
-        row.walkin_bought.add(p.user_id); row.walkin_contracts += 1; row.walkin_value += p.value;
+        row.walkin_bought.add(p.user_id); row.walkin_contracts += 1; row.walkin_value += p.value; row.walkin_paid += p.paid;
         if (p.approx) row.walkin_approx += 1;
         continue;
       }
       if (!cohort || !chat) row.bought.add(p.user_id);   // cohort: «اشتروا» is the nested step above
-      row.contracts += 1; row.value += p.value; if (p.approx) row.approx += 1; if (p.no_value) row.no_value += 1;
+      row.contracts += 1; row.value += p.value; row.paid += p.paid; if (p.approx) row.approx += 1; if (p.no_value) row.no_value += 1;
     }
 
     const out = [...groups.values()].map((r) => ({
@@ -279,18 +281,19 @@ module.exports = function makeHonestNumbers({ cairoDay, cairoDayBoundsSql, sqlUt
       bought: r.bought.size,
       contracts: r.contracts,
       value: r.value,
+      paid: r.paid,
       value_approx: r.approx > 0,
       approx_contracts: r.approx,
       no_value_contracts: r.no_value,
       ...(groupBy === 'branch' ? { walkin_visited: r.walkin_visited.size, walkin_bought: r.walkin_bought.size,
-        walkin_contracts: r.walkin_contracts, walkin_value: r.walkin_value, walkin_value_approx: r.walkin_approx > 0 } : {}),
+        walkin_contracts: r.walkin_contracts, walkin_value: r.walkin_value, walkin_paid: r.walkin_paid, walkin_value_approx: r.walkin_approx > 0 } : {}),
     }));
     return { rows: out, facts };
   }
 
   // Sum of the chat rows (walk-in row left out) — the «كل الشات» line.
   function chatTotals(rows) {
-    const t = { chats: 0, phones: 0, branch_or_coming: 0, visited: 0, bought: 0, contracts: 0, value: 0, approx_contracts: 0, no_value_contracts: 0 };
+    const t = { chats: 0, phones: 0, branch_or_coming: 0, visited: 0, bought: 0, contracts: 0, value: 0, paid: 0, approx_contracts: 0, no_value_contracts: 0 };
     for (const r of rows) {
       if (r.key === 'walkin') continue;
       for (const k of Object.keys(t)) t[k] += r[k] || 0;
@@ -345,10 +348,10 @@ module.exports = function makeHonestNumbers({ cairoDay, cairoDayBoundsSql, sqlUt
   // Every contract written in the range, by its own Cairo day — chat or walk-in,
   // whichever view the page is on: «قيمة البيع في الأسبوع» is always this.
   function rangeSales(facts, from, to) {
-    const t = { contracts: 0, value: 0, approx_contracts: 0, no_value_contracts: 0 };
+    const t = { contracts: 0, value: 0, paid: 0, approx_contracts: 0, no_value_contracts: 0 };
     for (const p of facts.purchases) {
       if (!inRange(p.day, from, to)) continue;
-      t.contracts += 1; t.value += p.value; if (p.approx) t.approx_contracts += 1; if (p.no_value) t.no_value_contracts += 1;
+      t.contracts += 1; t.value += p.value; t.paid += p.paid; if (p.approx) t.approx_contracts += 1; if (p.no_value) t.no_value_contracts += 1;
     }
     t.value_approx = t.approx_contracts > 0;
     return t;
@@ -368,8 +371,8 @@ module.exports = function makeHonestNumbers({ cairoDay, cairoDayBoundsSql, sqlUt
       by_source: sortRows(bySource),
       by_branch: sortRows(byBranch).map((r) => ({ ...r, branch: r.key })),
       chat_totals: chatTotals(bySource),
-      walkin_totals: w ? { visited: w.visited, bought: w.bought, contracts: w.contracts, value: w.value, value_approx: w.value_approx }
-        : { visited: 0, bought: 0, contracts: 0, value: 0, value_approx: false },
+      walkin_totals: w ? { visited: w.visited, bought: w.bought, contracts: w.contracts, value: w.value, paid: w.paid, value_approx: w.value_approx }
+        : { visited: 0, bought: 0, contracts: 0, value: 0, paid: 0, value_approx: false },
       week_sales: rangeSales(built.facts, from, to),
     };
   }
