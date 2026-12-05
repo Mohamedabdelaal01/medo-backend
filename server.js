@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-05-msg-why';
+const BUILD_VERSION = '2026-12-05-msg-backfill';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -5811,13 +5811,13 @@ async function messagingIdsFor(db, userId, depth = 0) {
 // chat customer himself are one visit a day for Meta), hashed so no ManyChat
 // id leaves in it. Never throws; counted on /health (msg_events).
 const msgKey = (userId) => crypto.createHash('sha256').update(String(userId)).digest('hex').slice(0, 20);
-async function sendMessagingEventFor(db, { userId, eventName, eventIdOf }) {
+async function sendMessagingEventFor(db, { userId, eventName, eventIdOf, eventTime }) {
   try {
     if (msgMode() === 'off') return { outcome: 'skipped', detail: 'off' };   // no ManyChat call while off
     if (isDemoContext()) { counters.countMsgEvent(eventName, 'skipped', 'demo'); return { outcome: 'skipped', detail: 'demo' }; }
     const found = await messagingIdsFor(db, userId);
     const out = found.skip ? { outcome: 'skipped', detail: found.skip }
-      : await sendMessagingEvent({ eventName, eventId: eventIdOf(msgKey(found.chatUserId)), ids: found.ids });
+      : await sendMessagingEvent({ eventName, eventId: eventIdOf(msgKey(found.chatUserId)), ids: found.ids, eventTime });
     counters.countMsgEvent(eventName, out.outcome, out.detail);
     return out;
   } catch (e) {
@@ -5961,6 +5961,77 @@ async function backfillPurchaseEstimates(db) {
   } finally {
     purchaseBackfillRunning = false;
   }
+  return out;
+}
+
+// «ابعت اللي فات» (owner 2026-12-05): a one-time back-send, «from the
+// conversation», of the sales and branch visits recorded since the day in the
+// Railway variable META_MSG_BACKFILL_SINCE (YYYY-MM-DD, a Cairo day) — only the
+// last MSG_BACKFILL_MAX_DAYS, since Meta refuses older events. Same event_ids
+// as the live sends (purchase_msg_<id>, visit_msg_<key>_<day>): Meta dedups one
+// it already has. Each event carries its own time. The chat phone
+// (LeadSubmitted) is not back-sent: ManyChat's own Meta link already sends it.
+// Runs once per (day, mode) — test first, then again when the switch is 'on' —
+// remembered in settings; paced, one ManyChat call at a time. Never throws;
+// /health msg_backfill.
+const MSG_BACKFILL_MAX_DAYS = 6.9;
+const MSG_BACKFILL_PACE_MS = (() => {
+  const v = Number(process.env.MSG_BACKFILL_PACE_MS);
+  return Number.isFinite(v) && v >= 0 && v <= 5000 ? v : 400;
+})();
+const msgBackfillState = { status: 'idle' };
+async function backfillMessagingEvents(db, env = process.env) {
+  const since = String(env.META_MSG_BACKFILL_SINCE || '').trim();
+  const mode = msgMode(env);
+  if (!since || mode === 'off') return { skipped: 'not_asked' };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(since)) { msgBackfillState.status = 'bad_day'; return { skipped: 'bad_day' }; }
+  const key = `msg_backfill:${since}:${mode}`;
+  if (getSetting(key)) { Object.assign(msgBackfillState, { status: 'done_before', key }); return { skipped: 'done_before' }; }
+  const out = { key, status: 'running', started_at: new Date().toISOString(),
+    purchases: { found: 0, sent: 0, sent_test: 0, rejected: {}, skipped: {} },
+    visits:    { found: 0, sent: 0, sent_test: 0, rejected: {}, skipped: {} } };
+  Object.assign(msgBackfillState, out);
+  const tally = (bucket, r) => {
+    if (r.outcome === 'sent' || r.outcome === 'sent_test') bucket[r.outcome]++;
+    else { const k = r.detail || 'unknown'; const m = r.outcome === 'rejected' ? bucket.rejected : bucket.skipped; m[k] = (m[k] || 0) + 1; }
+  };
+  const pause = () => new Promise(r => setTimeout(r, MSG_BACKFILL_PACE_MS));
+  try {
+    const fromUtc = toSqlUtc(cairoDayStart(since));   // the Cairo day's start, as UTC 'YYYY-MM-DD HH:MM:SS'
+    const sales = db.prepare(`
+      SELECT p.id, p.user_id, CAST(strftime('%s', ${RECORDED_AT('p')}) AS INTEGER) AS ts, e.list_total_estimate AS total
+      FROM purchases p LEFT JOIN purchase_estimates e ON e.purchase_id = p.id
+      WHERE datetime(${RECORDED_AT('p')}) >= datetime(?)
+        AND datetime(${RECORDED_AT('p')}) >= datetime('now', '-${MSG_BACKFILL_MAX_DAYS * 24} hours')
+      ORDER BY p.id`).all(fromUtc);
+    const visits = db.prepare(`
+      SELECT user_id, visit_day, CAST(strftime('%s', MIN(checked_in_at)) AS INTEGER) AS ts
+      FROM visit_checkins
+      WHERE datetime(checked_in_at) >= datetime(?)
+        AND datetime(checked_in_at) >= datetime('now', '-${MSG_BACKFILL_MAX_DAYS * 24} hours')
+      GROUP BY user_id, visit_day ORDER BY MIN(checked_in_at)`).all(fromUtc);
+    out.purchases.found = sales.length; out.visits.found = visits.length;
+    for (const r of sales) {
+      const value = purchaseValueFor(r.total == null ? null : { total: r.total }, db);
+      tally(out.purchases, await sendMessagingPurchaseFor(db, { userId: r.user_id, purchaseId: r.id, value, eventTime: Number(r.ts) || undefined }));
+      await pause();
+    }
+    for (const v of visits) {
+      tally(out.visits, await sendMessagingEventFor(db, { userId: v.user_id, eventName: 'QualifiedLead',
+        eventIdOf: (k) => `visit_msg_${k}_${v.visit_day}`, eventTime: Number(v.ts) || undefined }));
+      await pause();
+    }
+    out.status = 'done';
+    out.finished_at = new Date().toISOString();
+    db.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+      .run(key, JSON.stringify({ purchases: out.purchases, visits: out.visits, finished_at: out.finished_at }));
+    console.log(`[msg-backfill] ${key}: sales ${JSON.stringify(out.purchases)} visits ${JSON.stringify(out.visits)}`);
+  } catch (e) {
+    out.status = 'failed';
+    console.error('[msg-backfill] failed:', e && e.message);
+  }
+  Object.assign(msgBackfillState, out);
   return out;
 }
 
@@ -9290,6 +9361,7 @@ app.get('/health', (req, res) => {
     rate_limited:   c.rate_limited,
     msg_purchase:   { mode: msgMode(), ...c.msg_purchase },
     msg_events:     c.msg_events,
+    msg_backfill:   msgBackfillState,
     node:           process.versions.node,          // the Node 22 pin is checkable after a deploy
     jwt_secret_from_env: !!process.env.JWT_SECRET,
     jwt_rotated:    jwtRotated(),
@@ -9952,6 +10024,8 @@ try {
   const runBackfill = () => { try { backfillPurchaseEstimates(getLiveDb()).catch(() => {}); } catch (e) { console.error('[estimate-backfill] not run:', e && e.message); } };
   setTimeout(runBackfill, 2000).unref();
   setInterval(runBackfill, PURCHASE_BACKFILL_MS).unref();
+  // «ابعت اللي فات» (META_MSG_BACKFILL_SINCE): once per (day, mode), after the estimates had a head start.
+  setTimeout(() => { try { backfillMessagingEvents(getLiveDb()).catch(() => {}); } catch (e) { console.error('[msg-backfill] not run:', e && e.message); } }, 15000).unref();
 }
 
 app.listen(PORT, () => {
