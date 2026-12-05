@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-11-28-system-value';
+const BUILD_VERSION = '2026-12-05-msg-purchase';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -27,7 +27,7 @@ const { processScore, getScoringConfig, computeDecayedScore, classifyLead, DEFAU
 const { canSend, recordSend, getStateRotated, getWeeklyLimit } = require('./services/scheduler');
 const { decide, flowIdFor }= require('./services/nextAction');
 const { syncLeadClass }    = require('./services/tagging');
-const { sendMetaEvent, leadEventId } = require('./services/metaCapi');
+const { sendMetaEvent, leadEventId, sendMessagingPurchase, msgMode } = require('./services/metaCapi');
 const { callAi, getAiConfig, extractJson, isAllowedAiBaseUrl } = require('./services/ai');
 const { getManyChatClient }= require('./manychat/client');
 const counters             = require('./services/healthCounters');
@@ -5737,6 +5737,46 @@ const PURCHASE_ESTIMATE_WAIT_MS = (() => {
   const v = Number(process.env.PURCHASE_ESTIMATE_WAIT_MS);
   return Number.isFinite(v) && v >= 100 && v <= 60000 ? v : 20000;
 })();
+// Meta's Purchase «from the conversation» (2026-12-05, services/metaCapi.js
+// sendMessagingPurchase): for a customer who reached us by chat, the sale goes
+// with the conversation's own ids, so Meta credits the click-to-message ad that
+// started it. Off unless META_MSG_PURCHASE is 'test' or 'on'; the website
+// Purchase above is untouched either way. The ids come from ManyChat at send
+// time (never stored, never logged). Never throws; counted on /health.
+const MSG_CHANNEL_OF = { facebook: 'messenger', instagram: 'instagram' };
+async function messagingIdsFor(db, userId) {
+  const lead = db.prepare(`SELECT user_id, platform, manychat_source FROM lead_profiles WHERE user_id = ?`).get(userId);
+  if (!lead) return { skip: 'no_lead' };
+  if (String(lead.user_id).startsWith('walkin_') || lead.manychat_source === 'walkin') return { skip: 'walkin' };
+  const channel = MSG_CHANNEL_OF[lead.platform];
+  if (!channel) return { skip: 'no_platform' };
+  const r = await getManyChatClient().getMessagingIds({ user_id: lead.user_id });
+  counters.countMsgIds(r);
+  if (!r || !r.ok) return { skip: 'manychat_failed' };
+  return channel === 'messenger'
+    ? { ids: { channel, psid: r.id, pageId: r.page_id } }
+    : { ids: { channel, igsid: r.ig_id } };
+}
+async function sendMessagingPurchaseFor(db, { userId, purchaseId, value, eventTime }) {
+  try {
+    if (msgMode() === 'off') return { outcome: 'skipped', detail: 'off' };   // no ManyChat call while off
+    if (isDemoContext()) { counters.countMsgPurchase('skipped', 'demo'); return { outcome: 'skipped', detail: 'demo' }; }
+    const found = await messagingIdsFor(db, userId);
+    // a sale deleted while ManyChat answered (wrong customer) is no purchase
+    if (!db.prepare(`SELECT 1 FROM purchases WHERE id = ?`).get(purchaseId)) {
+      counters.countMsgPurchase('skipped', 'deleted');
+      return { outcome: 'skipped', detail: 'deleted' };
+    }
+    const out = found.skip ? { outcome: 'skipped', detail: found.skip }
+      : await sendMessagingPurchase({ ids: found.ids, purchaseId, value, eventTime });
+    counters.countMsgPurchase(out.outcome, out.detail);
+    return out;
+  } catch (e) {
+    console.error('[meta-capi] Purchase (messaging) error:', e && e.message);
+    counters.countMsgPurchase('skipped', 'error');
+    return { outcome: 'skipped', detail: 'error' };
+  }
+}
 function afterPurchase(db, req, { userId, purchaseId, rep, branch, price, contractNumber, viaReception, creditedByOther = false }) {
   // Meta's Purchase (the response has already gone): it waits at most
   // PURCHASE_ESTIMATE_WAIT_MS for the sale's estimate and goes with
@@ -5758,6 +5798,7 @@ function afterPurchase(db, req, { userId, purchaseId, rep, branch, price, contra
     }
     try { sendPurchaseEvent(capiLead, { userId, purchaseId, value }); }
     catch (err) { console.error('[meta-capi] Purchase failed:', err && err.message); }
+    sendMessagingPurchaseFor(db, { userId, purchaseId, value });   // never rejects
   };
   const timer = setTimeout(() => sendOnce(purchaseValueFor(null, db)), PURCHASE_ESTIMATE_WAIT_MS);
   if (typeof timer.unref === 'function') timer.unref();
@@ -5824,8 +5865,12 @@ async function backfillPurchaseEstimates(db) {
       if (!stored) { out.failed++; continue; }
       out.estimated++;
       if (r.in_window === 1) {
+        const value = purchaseValueFor(est, db);
         sendPurchaseEvent(capiLeadOf(db, r.user_id), { userId: r.user_id, purchaseId: r.id,
-          value: purchaseValueFor(est, db), eventTime: Number(r.ts) || undefined });
+          value, eventTime: Number(r.ts) || undefined });
+        // same event_id (purchase_msg_<id>) — Meta dedups one it already has
+        await sendMessagingPurchaseFor(db, { userId: r.user_id, purchaseId: r.id,
+          value, eventTime: Number(r.ts) || undefined });
         out.resent++;
       }
     }
@@ -9162,6 +9207,7 @@ app.get('/health', (req, res) => {
     lead_rule:      c.lead_rule,
     branch_repeats: c.branch_repeats,
     rate_limited:   c.rate_limited,
+    msg_purchase:   { mode: msgMode(), ...c.msg_purchase },
     node:           process.versions.node,          // the Node 22 pin is checkable after a deploy
     jwt_secret_from_env: !!process.env.JWT_SECRET,
     jwt_rotated:    jwtRotated(),

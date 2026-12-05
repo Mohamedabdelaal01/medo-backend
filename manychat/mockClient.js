@@ -7,10 +7,18 @@ function log(action, payload) {
 
 // getInfo's answer is settable (tests); default: the customer wrote 1 hour ago.
 let mockInfo = null;
+// getMessagingIds' answer is settable too (tests); default: not found.
+let mockIds = null;
 
 const mockClient = {
   mode: 'mock',
   setMockInfo(info) { mockInfo = info; },
+  setMockIds(ids) { mockIds = ids; },
+  async getMessagingIds({ user_id }) {
+    log('getMessagingIds', { user_id });
+    if (mockIds) return { ...mockIds };
+    return { ok: false, id: null, page_id: null, ig_id: null, error: 'mock' };
+  },
   async getInfo({ user_id }) {
     log('getInfo', { user_id });
     if (mockInfo) return { ...mockInfo };

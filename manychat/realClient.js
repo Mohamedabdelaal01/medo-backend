@@ -147,6 +147,21 @@ const realClient = {
     counters.countManyChatApi('getInfo', true);
     return { ok: true, last_interaction: li, ig_last_interaction: ili, error: null };
   },
+  // 2026-12-05 — the ids Meta's Purchase «from the conversation» needs:
+  // { ok, id, page_id, ig_id, error }. Each is a digits-only string or null
+  // (ManyChat sends some as numbers). The profile itself is never returned or
+  // logged — only these three ids leave this function.
+  async getMessagingIds({ user_id }) {
+    const r = await apiGetRaw('/subscriber/getInfo', { subscriber_id: user_id }, GETINFO_TIMEOUT_MS);
+    if (!r.ok) return { ok: false, id: null, page_id: null, ig_id: null, error: r.error };
+    const d = r.data;
+    if (!d || d.status !== 'success' || !d.data || typeof d.data !== 'object') {
+      return { ok: false, id: null, page_id: null, ig_id: null, error: 'no_value' };
+    }
+    const digits = (v) => ((typeof v === 'string' || typeof v === 'number') && /^\d{1,30}$/.test(String(v).trim()))
+      ? String(v).trim() : null;
+    return { ok: true, id: digits(d.data.id), page_id: digits(d.data.page_id), ig_id: digits(d.data.ig_id), error: null };
+  },
   async sendFlow({ user_id, flow_id }) {
     if (!flow_id) return { ok: false, error: 'No flow_id provided' };
     return apiCall('/sending/sendFlow', {

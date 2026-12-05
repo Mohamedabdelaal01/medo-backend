@@ -16,6 +16,10 @@ const demoClient = {
     return { ok: true, last_interaction: new Date(Date.now() - 3600e3).toISOString(),
       ig_last_interaction: null, error: null, skipped: 'demo' };
   },
+  async getMessagingIds() {
+    blockInDemo('manychat.getMessagingIds');
+    return { ok: false, id: null, page_id: null, ig_id: null, error: 'demo' };
+  },
   async sendFlow()       { return skipped('sendFlow'); },
   async setCustomField() { return skipped('setCustomField'); },
   async addTag()         { return skipped('addTag'); },
