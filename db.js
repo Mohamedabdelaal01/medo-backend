@@ -1164,6 +1164,24 @@ function initializeDatabase(dbPath = DB_PATH) {
     console.log(`✅ Migration: reclassified ${demoted} lead(s) previously marked hot only via the retired location-request override`);
   }
 
+  // 2026-12-05 — «ربط تلقائي بالتخمين» (owner chose it with the bot question):
+  // a NEW walk-in who told reception he came from Facebook / Instagram, on a
+  // day exactly ONE chat customer said he comes to this branch today, is
+  // linked to that chat — for Meta's Purchase «from the conversation» ONLY
+  // (the wife chats, the husband walks in with his own number). Never shown
+  // to staff, never merges profiles. One link per walk-in; a chat customer is
+  // linked once a day at most.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS meta_chat_links (
+      walkin_user_id TEXT PRIMARY KEY,
+      chat_user_id   TEXT NOT NULL,
+      branch         TEXT NOT NULL,
+      visit_day      TEXT NOT NULL,
+      created_at     DATETIME NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_meta_chat_links_chat ON meta_chat_links(chat_user_id, visit_day);
+  `);
+
   console.log('✅ Database initialized at:', dbPath);
   if (DB_PERSISTENT) {
     console.log('💾 Storage: PERSISTENT — data survives redeploys ✅');

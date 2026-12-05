@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-05-msg-purchase';
+const BUILD_VERSION = '2026-12-05-msg-link';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -1596,6 +1596,7 @@ app.delete('/api/leads/:user_id', requireAuth, requireRole('admin'), (req, res) 
     db.prepare(`DELETE FROM branch_customer_followups WHERE user_id = ?`).run(user_id);
     db.prepare(`DELETE FROM followup_log     WHERE user_id = ?`).run(user_id);
     db.prepare(`DELETE FROM revisit_followups WHERE user_id = ?`).run(user_id);
+    db.prepare(`DELETE FROM meta_chat_links WHERE walkin_user_id = ? OR chat_user_id = ?`).run(user_id, user_id);
     db.prepare(`DELETE FROM lead_profiles   WHERE user_id = ?`).run(user_id);
   });
   wipe();
@@ -2601,6 +2602,11 @@ app.post('/api/reception/walkin', requireAuth, authorizeRoles('reception', 'admi
     recordCheckin(db, { userId, branch, source: 'walkin', recordedBy: req.user?.name });
   });
   tx();
+
+  // «ربط تلقائي بالتخمين» (2026-12-05): a NEW profile that came «from Facebook /
+  // Instagram» may be the family of today's one expected chat customer — for
+  // Meta's Purchase «from the conversation» only (linkWalkinToChat).
+  if (!existed && !isDemoContext()) linkWalkinToChat(db, { walkinUserId: userId, branch, source: typedSource });
 
   // Meta CAPI "Lead" — walk-ins are real top-of-funnel signals too. Fire only
   // when this phone is NEW (mirrors the ManyChat path so a known customer
@@ -5744,10 +5750,43 @@ const PURCHASE_ESTIMATE_WAIT_MS = (() => {
 // Purchase above is untouched either way. The ids come from ManyChat at send
 // time (never stored, never logged). Never throws; counted on /health.
 const MSG_CHANNEL_OF = { facebook: 'messenger', instagram: 'instagram' };
-async function messagingIdsFor(db, userId) {
+// «ربط تلقائي بالتخمين» (2026-12-05, owner): a NEW walk-in profile whose
+// reception source is Facebook / Instagram, at a branch where exactly ONE chat
+// customer's latest plan says «today» (the same list as «جايين النهارده»,
+// visitIntent.expectedVisits) and that chat customer was not linked today →
+// meta_chat_links. Read by messagingIdsFor only (Meta), never by a staff view.
+// Two or more candidates, or none → no link (a wrong guess is worse than none).
+// Never throws; counted on /health (msg_purchase.links).
+const CHAT_SOURCES = new Set(['فيسبوك', 'انستجرام']);
+function linkWalkinToChat(db, { walkinUserId, branch, source }) {
+  try {
+    if (!CHAT_SOURCES.has(String(source || '').trim())) return null;
+    const { day, rows } = visitIntent.expectedVisits(db, branch);
+    const today = rows.filter(r => r.planned_when === 'today' && r.user_id !== walkinUserId
+      && !String(r.user_id).startsWith('walkin_'));
+    if (today.length !== 1) { counters.countMsgLink(today.length ? 'ambiguous' : 'none'); return null; }
+    const chat = today[0].user_id;
+    const taken = db.prepare(`SELECT 1 FROM meta_chat_links WHERE chat_user_id = ? AND visit_day = ?`).get(chat, day);
+    if (taken) { counters.countMsgLink('ambiguous'); return null; }
+    const ins = db.prepare(`INSERT OR IGNORE INTO meta_chat_links (walkin_user_id, chat_user_id, branch, visit_day)
+                            VALUES (?, ?, ?, ?)`).run(walkinUserId, chat, branch, day);
+    if (ins.changes) counters.countMsgLink('made');
+    return ins.changes ? chat : null;
+  } catch (e) {
+    console.error('[meta-link] failed:', e && e.message);
+    return null;
+  }
+}
+async function messagingIdsFor(db, userId, depth = 0) {
   const lead = db.prepare(`SELECT user_id, platform, manychat_source FROM lead_profiles WHERE user_id = ?`).get(userId);
   if (!lead) return { skip: 'no_lead' };
-  if (String(lead.user_id).startsWith('walkin_') || lead.manychat_source === 'walkin') return { skip: 'walkin' };
+  if (String(lead.user_id).startsWith('walkin_') || lead.manychat_source === 'walkin') {
+    // a walk-in linked to the chat that brought him (linkWalkinToChat): that chat's ids
+    const link = db.prepare(`SELECT chat_user_id FROM meta_chat_links WHERE walkin_user_id = ?`).get(lead.user_id);
+    if (!link || depth > 0) return { skip: 'walkin' };
+    counters.countMsgLink('used');
+    return messagingIdsFor(db, link.chat_user_id, depth + 1);
+  }
   const channel = MSG_CHANNEL_OF[lead.platform];
   if (!channel) return { skip: 'no_platform' };
   const r = await getManyChatClient().getMessagingIds({ user_id: lead.user_id });

@@ -41,7 +41,9 @@ const state = {
   // skipped (reason codes: walkin, no_platform, no_ids, off, …). No ids.
   msg_purchase: { sent: 0, sent_test: 0, rejected: {}, skipped: {},
     // which ids ManyChat's getInfo carried (presence only): proves the field names live
-    manychat_ids: { asked: 0, ok: 0, id: 0, page_id: 0, ig_id: 0 } },
+    manychat_ids: { asked: 0, ok: 0, id: 0, page_id: 0, ig_id: 0 },
+    // «ربط تلقائي»: walk-ins linked to a chat (made), not (none / ambiguous), links a Purchase used
+    links: { made: 0, none: 0, ambiguous: 0, used: 0 } },
 };
 const USAGE_KEYS = new Set([
   'rep_dashboard', 'ai_pages', 'ai_brief', 'ai_sql', 'mcp', 'mcp_tool',
@@ -111,10 +113,15 @@ function countMsgIds(r) {
   if (r.ig_id) c.ig_id++;
 }
 
+function countMsgLink(kind) {
+  const l = state.msg_purchase.links;
+  if (kind in l) l[kind]++;
+}
+
 function snapshot() {
   return JSON.parse(JSON.stringify(state));
 }
 
 module.exports = {
-  countTestEvent, countManyChatApi, countWindowSkip, countLeadSkipped, countBranchRepeat, countRateLimited, countUsage, countMsgPurchase, countMsgIds, snapshot,
+  countTestEvent, countManyChatApi, countWindowSkip, countLeadSkipped, countBranchRepeat, countRateLimited, countUsage, countMsgPurchase, countMsgIds, countMsgLink, snapshot,
 };
