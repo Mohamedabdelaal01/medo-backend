@@ -42,8 +42,14 @@ const state = {
   msg_purchase: { sent: 0, sent_test: 0, rejected: {}, skipped: {},
     // which ids ManyChat's getInfo carried (presence only): proves the field names live
     manychat_ids: { asked: 0, ok: 0, id: 0, page_id: 0, ig_id: 0 },
-    // «ربط تلقائي»: walk-ins linked to a chat (made), not (none / ambiguous), links a Purchase used
+    // «ربط تلقائي»: walk-ins linked to a chat (made), not (none / ambiguous), links an event used (sale or visit)
     links: { made: 0, none: 0, ambiguous: 0, used: 0 } },
+  // 2026-12-05 — the same «from the conversation» path for the phone left in
+  // the chat (LeadSubmitted) and the branch visit (QualifiedLead). Counts only.
+  msg_events: {
+    LeadSubmitted: { sent: 0, sent_test: 0, rejected: {}, skipped: {} },
+    QualifiedLead: { sent: 0, sent_test: 0, rejected: {}, skipped: {} },
+  },
 };
 const USAGE_KEYS = new Set([
   'rep_dashboard', 'ai_pages', 'ai_brief', 'ai_sql', 'mcp', 'mcp_tool',
@@ -103,6 +109,20 @@ function countMsgPurchase(outcome, detail) {
   m.skipped[k] = (m.skipped[k] || 0) + 1;
 }
 
+function countMsgEvent(name, outcome, detail) {
+  const m = state.msg_events[name];
+  if (!m) return;
+  if (outcome === 'sent') { m.sent++; return; }
+  if (outcome === 'sent_test') { m.sent_test++; return; }
+  if (outcome === 'rejected') {
+    const k = String(detail || 'request_failed').slice(0, 40);
+    m.rejected[k] = (m.rejected[k] || 0) + 1;
+    return;
+  }
+  const k = MSG_SKIP_REASONS.has(detail) ? detail : 'other';
+  m.skipped[k] = (m.skipped[k] || 0) + 1;
+}
+
 function countMsgIds(r) {
   const c = state.msg_purchase.manychat_ids;
   c.asked++;
@@ -123,5 +143,5 @@ function snapshot() {
 }
 
 module.exports = {
-  countTestEvent, countManyChatApi, countWindowSkip, countLeadSkipped, countBranchRepeat, countRateLimited, countUsage, countMsgPurchase, countMsgIds, countMsgLink, snapshot,
+  countTestEvent, countManyChatApi, countWindowSkip, countLeadSkipped, countBranchRepeat, countRateLimited, countUsage, countMsgPurchase, countMsgEvent, countMsgIds, countMsgLink, snapshot,
 };
