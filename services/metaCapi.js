@@ -450,9 +450,17 @@ async function sendMessagingEvent({ eventName, eventId, ids, value, eventTime },
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      // Meta's error text may quote the ids: every long digit run is masked.
-      console.error(`[meta-capi] ${label} (messaging, ${m}) rejected (HTTP ${res.status}): ${text.slice(0, 300).replace(/\d{8,}/g, '…')}`);
-      return { outcome: 'rejected', detail: `http_${res.status}` };
+      // Meta's whole reason (title + message) is logged, not a cut prefix; its
+      // text may quote the ids, so every long digit run is masked.
+      let why = text.slice(0, 300);
+      let sub = null;
+      try {
+        const e = JSON.parse(text).error || {};
+        sub = e.error_subcode || null;
+        why = `subcode ${sub || '-'} «${e.error_user_title || e.message || ''}»: ${String(e.error_user_msg || '').slice(0, 1000)}`;
+      } catch { /* not JSON: keep the prefix */ }
+      console.error(`[meta-capi] ${label} (messaging, ${m}, ${built.event.messaging_channel}) rejected (HTTP ${res.status}) ${why.replace(/\d{8,}/g, '…')}`);
+      return { outcome: 'rejected', detail: sub ? `http_${res.status}_${sub}` : `http_${res.status}` };
     }
     console.log(`[meta-capi] ${label} (messaging, ${m}, ${built.event.messaging_channel}) sent ✓ (event_id=${built.event.event_id.replace(/\d{8,}/g, '…')})`);
     return { outcome: m === 'test' ? 'sent_test' : 'sent', detail: null };
