@@ -36,6 +36,12 @@ const state = {
   // «نتأكد الأول» (check use before removing): key → { n, by_role }, live
   // sessions only (a demo_ session's hits go to `demo`). Roles only, no names.
   usage: {},
+  // 2026-12-05 — Meta's Purchase «from the conversation» (business_messaging):
+  // the switch's mode, then counts only: sent / rejected by Meta (HTTP status) /
+  // skipped (reason codes: walkin, no_platform, no_ids, off, …). No ids.
+  msg_purchase: { sent: 0, sent_test: 0, rejected: {}, skipped: {},
+    // which ids ManyChat's getInfo carried (presence only): proves the field names live
+    manychat_ids: { asked: 0, ok: 0, id: 0, page_id: 0, ig_id: 0 } },
 };
 const USAGE_KEYS = new Set([
   'rep_dashboard', 'ai_pages', 'ai_brief', 'ai_sql', 'mcp', 'mcp_tool',
@@ -80,10 +86,35 @@ function countUsage(key, role, demo = false) {
   row.by_role[r] = (row.by_role[r] || 0) + 1;
 }
 
+const MSG_SKIP_REASONS = new Set(['off', 'not_configured', 'no_test_code', 'demo', 'no_lead', 'walkin',
+  'no_platform', 'no_ids', 'manychat_failed', 'no_page', 'deleted', 'error']);
+function countMsgPurchase(outcome, detail) {
+  const m = state.msg_purchase;
+  if (outcome === 'sent') { m.sent++; return; }
+  if (outcome === 'sent_test') { m.sent_test++; return; }
+  if (outcome === 'rejected') {
+    const k = String(detail || 'request_failed').slice(0, 40);
+    m.rejected[k] = (m.rejected[k] || 0) + 1;
+    return;
+  }
+  const k = MSG_SKIP_REASONS.has(detail) ? detail : 'other';
+  m.skipped[k] = (m.skipped[k] || 0) + 1;
+}
+
+function countMsgIds(r) {
+  const c = state.msg_purchase.manychat_ids;
+  c.asked++;
+  if (!r || !r.ok) return;
+  c.ok++;
+  if (r.id) c.id++;
+  if (r.page_id) c.page_id++;
+  if (r.ig_id) c.ig_id++;
+}
+
 function snapshot() {
   return JSON.parse(JSON.stringify(state));
 }
 
 module.exports = {
-  countTestEvent, countManyChatApi, countWindowSkip, countLeadSkipped, countBranchRepeat, countRateLimited, countUsage, snapshot,
+  countTestEvent, countManyChatApi, countWindowSkip, countLeadSkipped, countBranchRepeat, countRateLimited, countUsage, countMsgPurchase, countMsgIds, snapshot,
 };

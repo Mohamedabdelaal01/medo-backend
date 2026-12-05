@@ -340,4 +340,110 @@ async function bulkSyncHistoricalLeads(leads = []) {
   return summary;
 }
 
-module.exports = { sendMetaEvent, bulkSyncHistoricalLeads, hashPhone, leadEventId, API_VERSION };
+// ════════════════════════════════════════════════════════════════════════════
+// Purchase «from the conversation» — Conversions API for Business Messaging
+// (2026-12-05, owner: «جهّزها وجرّبها الأول»).
+//
+// Grand's ads are click-to-Messenger / click-to-Instagram-Direct ads. The
+// website-style Purchase above is matched by a hashed phone + name only, so
+// Meta credits an ad with a sale only when the buyer's phone is on the same
+// Facebook account that clicked (≈ 1 sale in 5, 2026-12-04). This event names
+// the CONVERSATION itself (Messenger: page_id + page_scoped_user_id; Instagram:
+// ig_account_id + ig_sid), so Meta knows exactly which person clicked the ad.
+//
+// Mode (Railway variable META_MSG_PURCHASE): 'off' (default) | 'test' | 'on'.
+//   test → sent ONLY with a test_event_code (Events Manager → Test events):
+//          it never reaches ads reporting or optimisation. No code → not sent.
+//   on   → live. Its own event_id (purchase_msg_<id>), so it is never dropped
+//          as a duplicate of the website Purchase (purchase_<id>).
+// Config (Railway variables; each falls back to the website event's one):
+//   META_MSG_DATASET_ID    — the dataset linked to the Page (else META_PIXEL_ID)
+//   META_MSG_ACCESS_TOKEN  — a token with page_events (else META_ACCESS_TOKEN)
+//   META_MSG_TEST_EVENT_CODE — test mode's code (else META_TEST_EVENT_CODE)
+//   META_PAGE_ID / META_IG_ACCOUNT_ID — the Page / the Instagram account
+// Like sendMetaEvent it never throws; unlike it, it resolves to an outcome
+// ({ outcome: 'sent'|'sent_test'|'rejected'|'skipped', detail }) for /health.
+// ════════════════════════════════════════════════════════════════════════════
+const MSG_MODES = new Set(['off', 'test', 'on']);
+const ID_RE = /^\d{5,25}$/;
+function msgMode(env = process.env) {
+  const m = String(env.META_MSG_PURCHASE || '').trim().toLowerCase();
+  return MSG_MODES.has(m) ? m : 'off';
+}
+function msgConfig(env = process.env) {
+  return {
+    mode:      msgMode(env),
+    datasetId: (env.META_MSG_DATASET_ID || env.META_PIXEL_ID || '').trim(),
+    token:     (env.META_MSG_ACCESS_TOKEN || env.META_ACCESS_TOKEN || '').trim(),
+    testCode:  (env.META_MSG_TEST_EVENT_CODE || env.META_TEST_EVENT_CODE || '').trim(),
+    pageId:    (env.META_PAGE_ID || '').trim(),
+    igAccountId: (env.META_IG_ACCOUNT_ID || '').trim(),
+  };
+}
+
+/**
+ * The event for one sale, or { skip: reason }. Pure.
+ *   ids: { channel: 'messenger'|'instagram', psid?, pageId?, igsid?, igAccountId? }
+ */
+function buildMessagingPurchase({ ids, purchaseId, value, eventTime }) {
+  if (!ids || (ids.channel !== 'messenger' && ids.channel !== 'instagram')) return { skip: 'no_platform' };
+  let user_data;
+  if (ids.channel === 'messenger') {
+    if (!ID_RE.test(String(ids.psid || ''))) return { skip: 'no_ids' };
+    if (!ID_RE.test(String(ids.pageId || ''))) return { skip: 'no_page' };
+    user_data = { page_id: String(ids.pageId), page_scoped_user_id: String(ids.psid) };
+  } else {
+    if (!ID_RE.test(String(ids.igsid || ''))) return { skip: 'no_ids' };
+    if (!ID_RE.test(String(ids.igAccountId || ''))) return { skip: 'no_page' };
+    user_data = { ig_account_id: String(ids.igAccountId), ig_sid: String(ids.igsid) };
+  }
+  const v = Number(value);
+  return {
+    event: {
+      event_name: 'Purchase',
+      event_time: eventTimeOf(eventTime),
+      action_source: 'business_messaging',
+      messaging_channel: ids.channel,
+      event_id: `purchase_msg_${purchaseId}`,
+      user_data,
+      custom_data: { currency: 'EGP', value: Number.isFinite(v) && v >= 0 ? Math.round(v) : 0 },
+    },
+  };
+}
+
+async function sendMessagingPurchase({ ids, purchaseId, value, eventTime }, env = process.env) {
+  try {
+    const cfg = msgConfig(env);
+    const m = cfg.mode;
+    if (m === 'off') return { outcome: 'skipped', detail: 'off' };
+    if (blockInDemo('capi.msg')) return { outcome: 'skipped', detail: 'demo' };
+    if (!cfg.datasetId || !cfg.token) return { outcome: 'skipped', detail: 'not_configured' };
+    if (m === 'test' && !cfg.testCode) return { outcome: 'skipped', detail: 'no_test_code' };
+    const built = buildMessagingPurchase({
+      ids: ids && { ...ids, pageId: cfg.pageId || ids.pageId, igAccountId: cfg.igAccountId || ids.igAccountId },
+      purchaseId, value, eventTime,
+    });
+    if (built.skip) return { outcome: 'skipped', detail: built.skip };
+    const body = { data: [built.event], ...(m === 'test' ? { test_event_code: cfg.testCode } : {}) };
+    const res = await fetch(`https://graph.facebook.com/${API_VERSION}/${cfg.datasetId}/events?access_token=${encodeURIComponent(cfg.token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      // Meta's error text may quote the ids: every long digit run is masked.
+      console.error(`[meta-capi] Purchase (messaging, ${m}) rejected (HTTP ${res.status}): ${text.slice(0, 300).replace(/\d{8,}/g, '…')}`);
+      return { outcome: 'rejected', detail: `http_${res.status}` };
+    }
+    console.log(`[meta-capi] Purchase (messaging, ${m}, ${built.event.messaging_channel}) sent ✓ (event_id=${built.event.event_id})`);
+    return { outcome: m === 'test' ? 'sent_test' : 'sent', detail: null };
+  } catch (err) {
+    console.error(`[meta-capi] Purchase (messaging) failed: ${err && err.message}`);
+    return { outcome: 'rejected', detail: (err && err.name === 'TimeoutError') ? 'timeout' : 'request_failed' };
+  }
+}
+
+module.exports = { sendMetaEvent, bulkSyncHistoricalLeads, hashPhone, leadEventId, API_VERSION,
+  buildMessagingPurchase, sendMessagingPurchase, msgConfig, msgMode };
