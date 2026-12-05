@@ -381,11 +381,20 @@ function msgConfig(env = process.env) {
   };
 }
 
+// Business-messaging events this CRM sends (2026-12-05). Meta takes only its
+// own names on business_messaging (no custom names, no 'Lead' / 'FindLocation'):
+//   Purchase      — a sale (custom_data value, EGP)
+//   LeadSubmitted — the customer left his phone in the chat («الأرقام»)
+//   QualifiedLead — the customer visited a branch («الزيارات»: Meta has no
+//                   visit event for chats; the owner's 2nd priority, 2026-12-05)
+const MSG_EVENTS = new Set(['Purchase', 'LeadSubmitted', 'QualifiedLead']);
+
 /**
- * The event for one sale, or { skip: reason }. Pure.
+ * One business-messaging event, or { skip: reason }. Pure.
  *   ids: { channel: 'messenger'|'instagram', psid?, pageId?, igsid?, igAccountId? }
  */
-function buildMessagingPurchase({ ids, purchaseId, value, eventTime }) {
+function buildMessagingEvent({ eventName, eventId, ids, value, eventTime }) {
+  if (!MSG_EVENTS.has(eventName)) return { skip: 'bad_event' };
   if (!ids || (ids.channel !== 'messenger' && ids.channel !== 'instagram')) return { skip: 'no_platform' };
   let user_data;
   if (ids.channel === 'messenger') {
@@ -397,21 +406,28 @@ function buildMessagingPurchase({ ids, purchaseId, value, eventTime }) {
     if (!ID_RE.test(String(ids.igAccountId || ''))) return { skip: 'no_page' };
     user_data = { ig_account_id: String(ids.igAccountId), ig_sid: String(ids.igsid) };
   }
-  const v = Number(value);
-  return {
-    event: {
-      event_name: 'Purchase',
-      event_time: eventTimeOf(eventTime),
-      action_source: 'business_messaging',
-      messaging_channel: ids.channel,
-      event_id: `purchase_msg_${purchaseId}`,
-      user_data,
-      custom_data: { currency: 'EGP', value: Number.isFinite(v) && v >= 0 ? Math.round(v) : 0 },
-    },
+  const event = {
+    event_name: eventName,
+    event_time: eventTimeOf(eventTime),
+    action_source: 'business_messaging',
+    messaging_channel: ids.channel,
+    event_id: String(eventId),
+    user_data,
   };
+  if (eventName === 'Purchase') {
+    const v = Number(value);
+    event.custom_data = { currency: 'EGP', value: Number.isFinite(v) && v >= 0 ? Math.round(v) : 0 };
+  }
+  return { event };
 }
 
-async function sendMessagingPurchase({ ids, purchaseId, value, eventTime }, env = process.env) {
+/** The event for one sale, or { skip: reason }. Pure. */
+function buildMessagingPurchase({ ids, purchaseId, value, eventTime }) {
+  return buildMessagingEvent({ eventName: 'Purchase', eventId: `purchase_msg_${purchaseId}`, ids, value, eventTime });
+}
+
+async function sendMessagingEvent({ eventName, eventId, ids, value, eventTime }, env = process.env) {
+  const label = MSG_EVENTS.has(eventName) ? eventName : 'event';
   try {
     const cfg = msgConfig(env);
     const m = cfg.mode;
@@ -419,9 +435,10 @@ async function sendMessagingPurchase({ ids, purchaseId, value, eventTime }, env 
     if (blockInDemo('capi.msg')) return { outcome: 'skipped', detail: 'demo' };
     if (!cfg.datasetId || !cfg.token) return { outcome: 'skipped', detail: 'not_configured' };
     if (m === 'test' && !cfg.testCode) return { outcome: 'skipped', detail: 'no_test_code' };
-    const built = buildMessagingPurchase({
+    const built = buildMessagingEvent({
+      eventName, eventId,
       ids: ids && { ...ids, pageId: cfg.pageId || ids.pageId, igAccountId: cfg.igAccountId || ids.igAccountId },
-      purchaseId, value, eventTime,
+      value, eventTime,
     });
     if (built.skip) return { outcome: 'skipped', detail: built.skip };
     const body = { data: [built.event], ...(m === 'test' ? { test_event_code: cfg.testCode } : {}) };
@@ -434,16 +451,20 @@ async function sendMessagingPurchase({ ids, purchaseId, value, eventTime }, env 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       // Meta's error text may quote the ids: every long digit run is masked.
-      console.error(`[meta-capi] Purchase (messaging, ${m}) rejected (HTTP ${res.status}): ${text.slice(0, 300).replace(/\d{8,}/g, '…')}`);
+      console.error(`[meta-capi] ${label} (messaging, ${m}) rejected (HTTP ${res.status}): ${text.slice(0, 300).replace(/\d{8,}/g, '…')}`);
       return { outcome: 'rejected', detail: `http_${res.status}` };
     }
-    console.log(`[meta-capi] Purchase (messaging, ${m}, ${built.event.messaging_channel}) sent ✓ (event_id=${built.event.event_id})`);
+    console.log(`[meta-capi] ${label} (messaging, ${m}, ${built.event.messaging_channel}) sent ✓ (event_id=${built.event.event_id.replace(/\d{8,}/g, '…')})`);
     return { outcome: m === 'test' ? 'sent_test' : 'sent', detail: null };
   } catch (err) {
-    console.error(`[meta-capi] Purchase (messaging) failed: ${err && err.message}`);
+    console.error(`[meta-capi] ${label} (messaging) failed: ${err && err.message}`);
     return { outcome: 'rejected', detail: (err && err.name === 'TimeoutError') ? 'timeout' : 'request_failed' };
   }
 }
 
+function sendMessagingPurchase({ ids, purchaseId, value, eventTime }, env = process.env) {
+  return sendMessagingEvent({ eventName: 'Purchase', eventId: `purchase_msg_${purchaseId}`, ids, value, eventTime }, env);
+}
+
 module.exports = { sendMetaEvent, bulkSyncHistoricalLeads, hashPhone, leadEventId, API_VERSION,
-  buildMessagingPurchase, sendMessagingPurchase, msgConfig, msgMode };
+  buildMessagingPurchase, sendMessagingPurchase, buildMessagingEvent, sendMessagingEvent, MSG_EVENTS, msgConfig, msgMode };

@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-05-msg-link';
+const BUILD_VERSION = '2026-12-05-msg-visits';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -27,7 +27,7 @@ const { processScore, getScoringConfig, computeDecayedScore, classifyLead, DEFAU
 const { canSend, recordSend, getStateRotated, getWeeklyLimit } = require('./services/scheduler');
 const { decide, flowIdFor }= require('./services/nextAction');
 const { syncLeadClass }    = require('./services/tagging');
-const { sendMetaEvent, leadEventId, sendMessagingPurchase, msgMode } = require('./services/metaCapi');
+const { sendMetaEvent, leadEventId, sendMessagingPurchase, sendMessagingEvent, msgMode } = require('./services/metaCapi');
 const { callAi, getAiConfig, extractJson, isAllowedAiBaseUrl } = require('./services/ai');
 const { getManyChatClient }= require('./manychat/client');
 const counters             = require('./services/healthCounters');
@@ -660,6 +660,9 @@ function storeChatPhone(db, { userId, phone, capi }) {
     { phone, firstName: capi.firstName, lastName: capi.lastName, branch: capi.branch, gender: capi.gender,
       externalId: capi.psid || userId },
     leadEventId(userId, phone));
+  // the same Lead «from the conversation», for his FIRST chat phone only
+  const chatPhones = db.prepare(`SELECT COUNT(*) AS n FROM lead_phones WHERE user_id = ? AND source = 'chat'`).get(userId).n;
+  if (chatPhones === 1 && !isDemoContext()) msgLeadSubmitted(db, userId);
   return { stored: true, lead: true };
 }
 
@@ -2294,6 +2297,7 @@ app.post('/api/visits/confirm', requireAuth, authorizeRoles('reception', 'admin'
       { phone: visitPhone, firstName: lead.first_name, lastName: lead.last_name,
         gender: lead.gender, branch: visitBranch, externalId: lead.user_id },
       `visit_confirm_${lead.user_id}_${Date.now()}`);
+    msgBranchVisit(db, lead.user_id);   // the same visit «from the conversation»
   }
 
   // Event-Triggered Flow: Visit Confirmed — through the 24 h window guard
@@ -2629,6 +2633,9 @@ app.post('/api/reception/walkin', requireAuth, authorizeRoles('reception', 'admi
     sendMetaEvent('FindLocation',
       { phone: np, firstName: name, branch, externalId: userId },
       `visit_walkin_${userId}_${Date.now()}`);
+    // the same visit «from the conversation»: a chat customer by his own number,
+    // or a new walk-in linked above to today's one expected chat
+    msgBranchVisit(db, userId);
   }
 
   const storedSource = db.prepare(`SELECT campaign_source FROM lead_profiles WHERE user_id = ?`).get(userId)?.campaign_source ?? null;
@@ -5793,8 +5800,43 @@ async function messagingIdsFor(db, userId, depth = 0) {
   counters.countMsgIds(r);
   if (!r || !r.ok) return { skip: 'manychat_failed' };
   return channel === 'messenger'
-    ? { ids: { channel, psid: r.id, pageId: r.page_id } }
-    : { ids: { channel, igsid: r.ig_id } };
+    ? { ids: { channel, psid: r.id, pageId: r.page_id }, chatUserId: lead.user_id }
+    : { ids: { channel, igsid: r.ig_id }, chatUserId: lead.user_id };
+}
+// The phone left in the chat (LeadSubmitted) and the branch visit
+// (QualifiedLead) «from the conversation» (2026-12-05, owner's order: sales,
+// visits, numbers, chats). Same switch, same ids, same walk-in link as the
+// Purchase above; the website Lead / FindLocation are untouched. The event_id
+// is built from the CHAT customer it resolved to (a linked walk-in and the
+// chat customer himself are one visit a day for Meta), hashed so no ManyChat
+// id leaves in it. Never throws; counted on /health (msg_events).
+const msgKey = (userId) => crypto.createHash('sha256').update(String(userId)).digest('hex').slice(0, 20);
+async function sendMessagingEventFor(db, { userId, eventName, eventIdOf }) {
+  try {
+    if (msgMode() === 'off') return { outcome: 'skipped', detail: 'off' };   // no ManyChat call while off
+    if (isDemoContext()) { counters.countMsgEvent(eventName, 'skipped', 'demo'); return { outcome: 'skipped', detail: 'demo' }; }
+    const found = await messagingIdsFor(db, userId);
+    const out = found.skip ? { outcome: 'skipped', detail: found.skip }
+      : await sendMessagingEvent({ eventName, eventId: eventIdOf(msgKey(found.chatUserId)), ids: found.ids });
+    counters.countMsgEvent(eventName, out.outcome, out.detail);
+    return out;
+  } catch (e) {
+    console.error(`[meta-capi] ${eventName} (messaging) error:`, e && e.message);
+    counters.countMsgEvent(eventName, 'skipped', 'error');
+    return { outcome: 'skipped', detail: 'error' };
+  }
+}
+// One LeadSubmitted per chat customer (his first chat phone); one
+// QualifiedLead per chat customer per Cairo day. Fire-and-forget, after the
+// caller's transaction (setImmediate).
+function msgLeadSubmitted(db, userId) {
+  if (msgMode() === 'off') return;
+  setImmediate(() => { sendMessagingEventFor(db, { userId, eventName: 'LeadSubmitted', eventIdOf: (k) => `leadsub_msg_${k}` }); });
+}
+function msgBranchVisit(db, userId) {
+  if (msgMode() === 'off') return;
+  const day = cairoDay();
+  setImmediate(() => { sendMessagingEventFor(db, { userId, eventName: 'QualifiedLead', eventIdOf: (k) => `visit_msg_${k}_${day}` }); });
 }
 async function sendMessagingPurchaseFor(db, { userId, purchaseId, value, eventTime }) {
   try {
@@ -9247,6 +9289,7 @@ app.get('/health', (req, res) => {
     branch_repeats: c.branch_repeats,
     rate_limited:   c.rate_limited,
     msg_purchase:   { mode: msgMode(), ...c.msg_purchase },
+    msg_events:     c.msg_events,
     node:           process.versions.node,          // the Node 22 pin is checkable after a deploy
     jwt_secret_from_env: !!process.env.JWT_SECRET,
     jwt_rotated:    jwtRotated(),
