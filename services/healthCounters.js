@@ -41,7 +41,8 @@ const state = {
   // skipped (reason codes: walkin, no_platform, no_ids, off, …). No ids.
   msg_purchase: { sent: 0, sent_test: 0, rejected: {}, skipped: {},
     // which ids ManyChat's getInfo carried (presence only): proves the field names live
-    manychat_ids: { asked: 0, ok: 0, id: 0, page_id: 0, ig_id: 0 },
+    manychat_ids: { asked: 0, ok: 0, id: 0, page_id: 0, ig_id: 0, switched: 0 },
+    rejected_shapes: {},
     // «ربط تلقائي»: walk-ins linked to a chat (made), not (none / ambiguous), links an event used (sale or visit)
     links: { made: 0, none: 0, ambiguous: 0, used: 0 } },
   // 2026-12-05 — the same «from the conversation» path for the phone left in
@@ -95,7 +96,7 @@ function countUsage(key, role, demo = false) {
 }
 
 const MSG_SKIP_REASONS = new Set(['off', 'not_configured', 'no_test_code', 'demo', 'no_lead', 'walkin',
-  'no_platform', 'no_ids', 'manychat_failed', 'no_page', 'deleted', 'error']);
+  'no_platform', 'no_ids', 'manychat_failed', 'no_page', 'deleted', 'error', 'no_chat']);
 function countMsgPurchase(outcome, detail) {
   const m = state.msg_purchase;
   if (outcome === 'sent') { m.sent++; return; }
@@ -133,6 +134,17 @@ function countMsgIds(r) {
   if (r.ig_id) c.ig_id++;
 }
 
+// a chat customer whose event went on his other channel (messagingIdsFor)
+function countMsgSwitch() { state.msg_purchase.manychat_ids.switched++; }
+// a refused messaging event, by what the contact looked like (messagingIdsFor
+// shape: "messenger:m-g" …) — the evidence for the next fix, no id in it
+const SHAPE_RE = /^(messenger|instagram):[m-][i-][g-]$/;
+function countMsgRejectedShape(shape) {
+  const r = state.msg_purchase.rejected_shapes;
+  const k = SHAPE_RE.test(String(shape)) ? shape : 'other';
+  r[k] = (r[k] || 0) + 1;
+}
+
 function countMsgLink(kind) {
   const l = state.msg_purchase.links;
   if (kind in l) l[kind]++;
@@ -143,5 +155,5 @@ function snapshot() {
 }
 
 module.exports = {
-  countTestEvent, countManyChatApi, countWindowSkip, countLeadSkipped, countBranchRepeat, countRateLimited, countUsage, countMsgPurchase, countMsgEvent, countMsgIds, countMsgLink, snapshot,
+  countTestEvent, countManyChatApi, countWindowSkip, countLeadSkipped, countBranchRepeat, countRateLimited, countUsage, countMsgPurchase, countMsgEvent, countMsgIds, countMsgSwitch, countMsgRejectedShape, countMsgLink, snapshot,
 };

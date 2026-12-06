@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-05-msg-backfill';
+const BUILD_VERSION = '2026-12-06-msg-channel';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -5794,14 +5794,29 @@ async function messagingIdsFor(db, userId, depth = 0) {
     counters.countMsgLink('used');
     return messagingIdsFor(db, link.chat_user_id, depth + 1);
   }
-  const channel = MSG_CHANNEL_OF[lead.platform];
+  let channel = MSG_CHANNEL_OF[lead.platform];
   if (!channel) return { skip: 'no_platform' };
   const r = await getManyChatClient().getMessagingIds({ user_id: lead.user_id });
   counters.countMsgIds(r);
   if (!r || !r.ok) return { skip: 'manychat_failed' };
+  // A Messenger customer with no Messenger conversation in ManyChat
+  // (r.messenger === false, 2026-12-06): his ManyChat id is no Page-scoped id
+  // (Meta refuses it, 2804068). If he chats on Instagram, the event goes there
+  // (our platform is set per ManyChat flow and can be wrong); otherwise
+  // nothing is sent. undefined (an older client) keeps the platform as it is.
+  // The other way round is left alone: an Instagram contact may carry a
+  // last_interaction too.
+  if (channel === 'messenger' && r.messenger === false) {
+    if (!(r.instagram === true && r.ig_id)) return { skip: 'no_chat' };
+    channel = 'instagram';
+    counters.countMsgSwitch();
+  }
+  // what the contact looked like, counted with a refusal on /health
+  // (msg_purchase.rejected_shapes): channel : m(essenger) i(nstagram) g(ig_id)
+  const shape = `${channel}:${r.messenger ? 'm' : '-'}${r.instagram ? 'i' : '-'}${r.ig_id ? 'g' : '-'}`;
   return channel === 'messenger'
-    ? { ids: { channel, psid: r.id, pageId: r.page_id }, chatUserId: lead.user_id }
-    : { ids: { channel, igsid: r.ig_id }, chatUserId: lead.user_id };
+    ? { ids: { channel, psid: r.id, pageId: r.page_id }, chatUserId: lead.user_id, shape }
+    : { ids: { channel, igsid: r.ig_id }, chatUserId: lead.user_id, shape };
 }
 // The phone left in the chat (LeadSubmitted) and the branch visit
 // (QualifiedLead) «from the conversation» (2026-12-05, owner's order: sales,
@@ -5819,6 +5834,7 @@ async function sendMessagingEventFor(db, { userId, eventName, eventIdOf, eventTi
     const out = found.skip ? { outcome: 'skipped', detail: found.skip }
       : await sendMessagingEvent({ eventName, eventId: eventIdOf(msgKey(found.chatUserId)), ids: found.ids, eventTime });
     counters.countMsgEvent(eventName, out.outcome, out.detail);
+    if (out.outcome === 'rejected') counters.countMsgRejectedShape(found.shape);
     return out;
   } catch (e) {
     console.error(`[meta-capi] ${eventName} (messaging) error:`, e && e.message);
@@ -5851,6 +5867,7 @@ async function sendMessagingPurchaseFor(db, { userId, purchaseId, value, eventTi
     const out = found.skip ? { outcome: 'skipped', detail: found.skip }
       : await sendMessagingPurchase({ ids: found.ids, purchaseId, value, eventTime });
     counters.countMsgPurchase(out.outcome, out.detail);
+    if (out.outcome === 'rejected') counters.countMsgRejectedShape(found.shape);
     return out;
   } catch (e) {
     console.error('[meta-capi] Purchase (messaging) error:', e && e.message);

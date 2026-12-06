@@ -160,7 +160,13 @@ const realClient = {
     }
     const digits = (v) => ((typeof v === 'string' || typeof v === 'number') && /^\d{1,30}$/.test(String(v).trim()))
       ? String(v).trim() : null;
-    return { ok: true, id: digits(d.data.id), page_id: digits(d.data.page_id), ig_id: digits(d.data.ig_id), error: null };
+    // messenger / instagram: has the contact a conversation on that channel
+    // (ManyChat's last_interaction / ig_last_interaction, as getLastInteraction
+    // reads them). A contact with no Messenger conversation has a ManyChat id
+    // that is no Page-scoped id (Meta: 2804068 «Invalid Page-scoped user ID»).
+    const seen = (v) => typeof v === 'string' && v.trim() !== '';
+    return { ok: true, id: digits(d.data.id), page_id: digits(d.data.page_id), ig_id: digits(d.data.ig_id),
+      messenger: seen(d.data.last_interaction), instagram: seen(d.data.ig_last_interaction), error: null };
   },
   async sendFlow({ user_id, flow_id }) {
     if (!flow_id) return { ok: false, error: 'No flow_id provided' };
