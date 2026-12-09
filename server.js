@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-06-msg-channel';
+const BUILD_VERSION = '2026-12-09-unrouted';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -1570,6 +1570,80 @@ app.put('/api/leads/:user_id/assign', requireAuth, requireRole('admin'), (req, r
     .run(rep_name || null, req.params.user_id);
 
   return res.json({ ok: true, user_id: req.params.user_id, assigned_rep: rep_name || null });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// «طلبات من غير فرع» (the owner 2026-12-09: «أقرب فرع، والباقي عند الأدمن»):
+// a customer who gave his number (a call request, or his number before any
+// branch) but no branch is in no branch's list (/api/branch/leads needs a
+// branch_selected). The bot routes the ones whose area it knows to the
+// nearest branch itself; the rest wait here for the admin to pick a branch.
+//   GET  /api/admin/unrouted-leads?days=30 — newest request first
+//   POST /api/admin/unrouted-leads/:user_id/branch { branch } — routes him:
+//        a branch_selected with source 'admin' and no raw_payload (honest
+//        numbers count it as no chat step, like a walk-in's), 0 points.
+// ════════════════════════════════════════════════════════════════════════════
+const UNROUTED_MAX_DAYS = 90;
+function unroutedLeads(db, days) {
+  return db.prepare(`
+    SELECT lp.user_id, lp.first_name, COALESCE(lp.lead_class, 'cold') AS lead_class,
+      lp.platform, lp.last_input_text,
+      COALESCE(lp.phone, (SELECT ph.phone FROM lead_phones ph
+                          WHERE ph.user_id = lp.user_id ORDER BY ph.id LIMIT 1)) AS phone,
+      r.last_request_at, r.calls, r.addresses
+    FROM (
+      SELECT user_id, MAX(created_at) AS last_request_at,
+        SUM(event_type = 'contact_request') AS calls,
+        SUM(event_type = 'location_request') AS addresses
+      FROM events
+      WHERE event_type IN ('contact_request', 'location_request')
+        AND created_at >= datetime('now', ?)
+      GROUP BY user_id
+    ) r
+    JOIN lead_profiles lp ON lp.user_id = r.user_id
+    WHERE EXISTS (SELECT 1 FROM lead_phones ph WHERE ph.user_id = lp.user_id)
+      AND NOT EXISTS (SELECT 1 FROM events b WHERE b.user_id = lp.user_id AND b.event_type = 'branch_selected')
+      AND NOT EXISTS (SELECT 1 FROM events l WHERE l.user_id = lp.user_id AND l.event_type = 'location_request'
+                      AND NULLIF(TRIM(COALESCE(l.branch, '')), '') IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM lead_visits v WHERE v.user_id = lp.user_id)
+      AND COALESCE(lp.manychat_source, '') != 'walkin'
+    ORDER BY r.last_request_at DESC
+    LIMIT 300
+  `).all(`-${days} days`);
+}
+
+app.get('/api/admin/unrouted-leads', requireAuth, requireRole('admin'), (req, res) => {
+  const n = Number.parseInt(req.query.days, 10);
+  const days = Number.isFinite(n) && n > 0 ? Math.min(n, UNROUTED_MAX_DAYS) : 30;
+  const db = getDb();
+  const leads = unroutedLeads(db, days).map((r) => ({
+    ...r,
+    asked: r.calls > 0 && r.addresses > 0 ? 'both' : r.calls > 0 ? 'call' : 'address',
+  }));
+  return res.json({ days, count: leads.length, leads });
+});
+
+app.post('/api/admin/unrouted-leads/:user_id/branch', requireAuth, requireRole('admin'), (req, res) => {
+  const db = getDb();
+  const branch = intakeBranch(req.body?.branch, { db });
+  if (!branch) return res.status(400).json({ error: 'اختار فرع من القايمة', code: 'branch_unknown' });
+  const lead = db.prepare(`SELECT user_id, first_name, total_score, preferred_branch FROM lead_profiles WHERE user_id = ?`).get(req.params.user_id);
+  if (!lead) return res.status(404).json({ error: 'lead_not_found' });
+  if (!db.prepare(`SELECT 1 FROM lead_phones WHERE user_id = ? LIMIT 1`).get(lead.user_id)) {
+    return res.status(400).json({ error: 'العميل ده مبعتش رقمه', code: 'no_phone' });
+  }
+  if (db.prepare(`SELECT 1 FROM events WHERE user_id = ? AND event_type = 'branch_selected' LIMIT 1`).get(lead.user_id)) {
+    return res.status(409).json({ error: 'العميل ده اتحوّل لفرع خلاص', code: 'already_routed' });
+  }
+  db.transaction(() => {
+    db.prepare(`
+      INSERT INTO events (event_id, user_id, first_name, event_type, event_value, score_delta, current_score, branch, source)
+      VALUES (?, ?, ?, 'branch_selected', ?, 0, ?, ?, 'admin')
+    `).run(crypto.randomUUID(), lead.user_id, lead.first_name, branch, lead.total_score || 0, branch);
+    if (!lead.preferred_branch) db.prepare(`UPDATE lead_profiles SET preferred_branch = ? WHERE user_id = ?`).run(branch, lead.user_id);
+    auditLog(db, req.user?.name, 'route_to_branch', lead.user_id, { branch: null, to: branch });
+  })();
+  return res.json({ ok: true, user_id: lead.user_id, branch });
 });
 
 // ════════════════════════════════════════════════════════════════════════════
