@@ -158,6 +158,12 @@ function initializeDatabase(dbPath = DB_PATH) {
     `growth_tool_id   TEXT`,
     `manychat_source  TEXT`,   // 'manychat' channel marker
     `extra_fields     TEXT`,   // JSON dump of anything new ManyChat sends
+    // What the prices system's bot understood from the customer's typed words
+    // (its bot_interest: the model / budget / branch asked; its hot reason).
+    // Newest wins; bot_at = when the bot last said something about him.
+    `bot_interest     TEXT`,
+    `bot_reason       TEXT`,
+    `bot_at           DATETIME`,
   ]) {
     try {
       db.exec(`ALTER TABLE lead_profiles ADD COLUMN ${col}`);

@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-09-unrouted';
+const BUILD_VERSION = '2026-12-09-bot-note';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -744,6 +744,11 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
     // first_name/last_name aren't sent; ig_username is the @handle for sales.
     full_name,
     ig_username,
+    // What the prices system's bot understood (grand-system crmEventBody):
+    // bot_interest = the model / budget / branch he asked about, bot_reason =
+    // why he looks hot. Shown on the lead page; never scored.
+    bot_interest,
+    bot_reason,
   } = req.body;
 
   // Derive first/last name. Prefer explicit first_name/last_name; otherwise split
@@ -776,13 +781,22 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
     'campaign_source','ad_id','visit_code','phone','product','category',
     'last_name','gender','locale','timezone','last_input_text','subscribed_at',
     'growth_tool_id','source','branch','event_id','platform',
-    'full_name','ig_username','psid','test',
+    'full_name','ig_username','psid','test','bot_interest','bot_reason',
   ]);
   const extraFields = {};
   for (const k of Object.keys(req.body || {})) {
     if (!KNOWN_FIELDS.has(k)) extraFields[k] = req.body[k];
   }
   const extraFieldsJson = Object.keys(extraFields).length ? JSON.stringify(extraFields) : null;
+
+  // The bot's understanding: a short plain text, or nothing.
+  const botText = (v) => {
+    if (typeof v !== 'string') return null;
+    const t = v.replace(/\s+/g, ' ').trim();
+    return t ? t.slice(0, 120) : null;
+  };
+  const botInterest = botText(bot_interest);
+  const botReason = botText(bot_reason);
 
   // Normalise: ManyChat flows send "product" & "category" instead of event_value.
   // Use event_value when present; fall back to product name for product_details events.
@@ -1045,6 +1059,10 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
       platform            = COALESCE(platform, ?),
       ig_username         = COALESCE(?, ig_username),
       extra_fields        = COALESCE(?, extra_fields),
+      -- the bot's understanding: newest wins, kept when an event has none
+      bot_interest        = COALESCE(?, bot_interest),
+      bot_reason          = COALESCE(?, bot_reason),
+      bot_at              = CASE WHEN ? IS NOT NULL OR ? IS NOT NULL THEN datetime('now') ELSE bot_at END,
       last_activity       = datetime('now')
     WHERE user_id = ?
   `).run(
@@ -1075,6 +1093,7 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
     normalizedPlatform,
     igHandle,
     extraFieldsJson,
+    botInterest, botReason, botInterest, botReason,
     user_id
   );
 
