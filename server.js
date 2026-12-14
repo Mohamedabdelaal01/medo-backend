@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-09-security-floor';
+const BUILD_VERSION = '2026-12-14-reception-page-sale';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -1996,10 +1996,66 @@ function todayCheckin(db, userId, branch) {
 // Phase 2 r2: a sale recorded today for a customer who checked in today at
 // the branch takes back today's «مشي من غير شراء» answer there (he bought —
 // the reason no longer stands). Call it INSIDE the sale's transaction.
-function clearLeftOnSale(db, userId, branch) {
+// `checkin`: the visit the sale belongs to (reception's late sale: an earlier
+// day's visit); absent → today's.
+function clearLeftOnSale(db, userId, branch, checkin) {
   if (!userId || !branch) return 0;
-  const ci = todayCheckin(db, userId, branch);
+  const ci = checkin || todayCheckin(db, userId, branch);
   return ci ? db.prepare(`DELETE FROM visit_outcomes WHERE checkin_id = ?`).run(ci.id).changes : 0;
+}
+
+// ── Reception's sale from the customer's page (owner 2026-12-14: «يسجل بيعة
+// لو نسيت تسجلها في نفس اليوم» + «تعرف تسجل التاريخ بتاع الشراء لو العميل
+// مزارش في نفس اليوم») ────────────────────────────────────────────────────────
+// Reception finds any customer by phone (the top search), opens his page and
+// types a sale with its purchase day: today or one of the last
+// RECEPTION_SALE_PAST_DAYS Cairo days, with or without a visit that day. The
+// sale is the customer's own record (same user_id → Meta's Purchase finds his
+// chat, like any sale), dated that day; recorded_at keeps the typing moment.
+// When he checked in at the branch that day, the sale belongs to that visit
+// (its salesperson is the default, «مشي» of that visit goes, a visit with no
+// salesperson and no later visit gets the sale's one). Older → the branch
+// manager's «تسجيل شراء» + «تعديل تاريخ التعاقد».
+const RECEPTION_SALE_PAST_DAYS = 30;
+// Meta refuses an event older than 7 days: an older sale goes with the send time.
+const META_EVENT_MAX_AGE_S = 6.9 * 24 * 3600;
+// The customer's check-in at a branch on a Cairo day, or null.
+function checkinOn(db, userId, branch, day) {
+  return db.prepare(`SELECT * FROM visit_checkins WHERE user_id = ? AND branch = ? AND visit_day = ?`)
+    .get(userId, branch, day) || null;
+}
+// His first check-in at the branch AFTER `checkin` (a later visit), or null.
+function nextCheckinAfter(db, userId, branch, checkin) {
+  return db.prepare(`SELECT * FROM visit_checkins WHERE user_id = ? AND branch = ? AND visit_day > ?
+                     ORDER BY visit_day LIMIT 1`).get(userId, branch, checkin.visit_day) || null;
+}
+// The salesperson linked at THAT visit: lead_visits keeps one row per
+// (customer, branch), so its sales_rep is that visit's only when it was set
+// at/after that check-in and before the next one.
+function visitRepOf(lv, checkin, next) {
+  if (!lv || !checkin || !repSetThisVisit(lv.sales_rep, lv.sales_rep_set_at, checkin.checked_in_at)) return null;
+  if (next && repSetThisVisit(lv.sales_rep, lv.sales_rep_set_at, next.checked_in_at)) return null;
+  return lv.sales_rep;
+}
+// An earlier day's contract time: that Cairo day at the typing moment's Cairo
+// time of day (as a manager's date edit), never before that day's arrival.
+function pastContractTime(day, checkedInAt, now = new Date()) {
+  const moved = movedContractTime(toSqlUtc(now), day, now);
+  const inAt = checkedInAt ? sqlUtcToDate(checkedInAt) : null;
+  if (inAt && !Number.isNaN(inAt.getTime()) && cairoDay(inAt) === day && toSqlUtc(inAt) > moved) return toSqlUtc(inAt);
+  return moved;
+}
+// The body's sale_day → { day } | { error, code }.
+function parseReceptionSaleDay(v, today = cairoDay()) {
+  const bad = { error: 'تاريخ الشراء لازم يكون يوم زي 2026-12-14', code: 'bad_sale_day' };
+  if (typeof v !== 'string') return bad;
+  const day = westernDigits(v.trim());
+  if (!honest.isDay(day)) return bad;
+  if (day > today) return { error: 'مينفعش تاريخ الشراء يبقى بعد النهارده', code: 'sale_day_future' };
+  if (day < honest.addDays(today, -RECEPTION_SALE_PAST_DAYS)) {
+    return { error: `البيعة أقدم من ${RECEPTION_SALE_PAST_DAYS} يوم — مدير الفرع يسجّلها من صفحة العميل`, code: 'sale_day_too_old' };
+  }
+  return { day };
 }
 
 // Phase 0 r4: is the customer on one of THIS branch's reception lists — the
@@ -3027,6 +3083,50 @@ app.get('/api/reception/expected-visits', requireAuth, authorizeRoles('reception
 });
 
 // ════════════════════════════════════════════════════════════════════════════
+// GET /api/reception/sale-context?user_id= — what the customer's page form
+// «سجّل بيعة» (reception, 2026-12-14) shows beside the purchase day: his
+// visits at the branch in the window (that visit's salesperson is the form's
+// default) and the contracts already recorded there (so a sale isn't typed
+// twice). Read-only. reception / faisal + nasr_city managers → own branch;
+// admin → ?branch=. → { branch, today, min_day, visits[], sales[] }
+// ════════════════════════════════════════════════════════════════════════════
+app.get('/api/reception/sale-context', requireAuth, authorizeRoles('reception', 'admin', 'branch_manager'), (req, res) => {
+  if (denyNonReceptionManager(req, res)) return;
+  const branch = actsAsReception(req)
+    ? (req.user.branch || null)
+    : ((typeof req.query.branch === 'string' && req.query.branch.trim()) || null);
+  if (!branch) return res.status(400).json({ error: 'branch_required' });
+  const userId = typeof req.query.user_id === 'string' ? req.query.user_id.trim() : '';
+  const db = getDb();
+  if (!userId || !db.prepare(`SELECT 1 FROM lead_profiles WHERE user_id = ?`).get(userId)
+      || !canSeeLead(db, req.user, userId)) {
+    return res.status(404).json({ error: 'العميل ده مش موجود', code: 'lead_not_found' });
+  }
+  const today = cairoDay();
+  const minDay = honest.addDays(today, -RECEPTION_SALE_PAST_DAYS);
+  const lv = db.prepare(`SELECT * FROM lead_visits WHERE user_id = ? AND branch = ?`).get(userId, branch);
+  const checkins = db.prepare(`SELECT * FROM visit_checkins WHERE user_id = ? AND branch = ? AND visit_day >= ?
+                               ORDER BY visit_day DESC`).all(userId, branch, minDay);
+  const visits = checkins.map((c, i) => {
+    const later = i > 0 ? checkins[i - 1] : null;   // newest first: the one before is the next visit
+    const repThen = visitRepOf(lv, c, later);
+    const arrived = sqlUtcToDate(c.checked_in_at);
+    return {
+      visit_day: c.visit_day,
+      arrival_time: arrived && !isNaN(arrived) ? cairoHHMM(arrived) : null,
+      sales_rep: repThen,
+      previous_sales_rep: repThen ? null : (lv && lv.sales_rep) || null,
+    };
+  });
+  const [start] = cairoDayBoundsSql(minDay);
+  const sales = db.prepare(`SELECT contract_number, rep, created_at FROM purchases
+                            WHERE user_id = ? AND branch = ? AND datetime(created_at) >= ?
+                            ORDER BY datetime(created_at) DESC, id DESC`).all(userId, branch, start)
+    .map(p => ({ day: honest.dayOf(p.created_at), contract_number: p.contract_number || null, rep: p.rep || null }));
+  return res.json({ branch, today, min_day: minDay, visits, sales });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
 // POST /api/reception/sales — reception records a sale FOR a salesperson
 // (owner 2026-11-16: «الريسبشن هو اللي بيسجل البيع للسيلز وبيكتب بيانات العقد»).
 // The sale is stored IN THE SALESPERSON'S NAME (purchases.rep — it counts for
@@ -3039,9 +3139,12 @@ app.get('/api/reception/expected-visits', requireAuth, authorizeRoles('reception
 // follow-up and the customer's owner stay with the first one (changing the
 // visit's salesperson is the list's explicit «غيّر» → set-sales).
 // Body: { user_id, sales_rep?, product_ids[], contract_number, price?, notes?,
-//         branch? (admin only) }
+//         branch? (admin only), sale_day? }
 //   reception / faisal + nasr_city managers → locked to own branch.
-// Only for a customer checked in TODAY (Cairo day) at the branch. Everything
+// Without sale_day («زيارة اليوم»): only for a customer checked in TODAY (Cairo
+// day) at the branch. With sale_day (the customer's page, 2026-12-14): the
+// purchase day — today or up to RECEPTION_SALE_PAST_DAYS back — visit that
+// day or not (see «Reception's sale from the customer's page»). Everything
 // up to the commit is synchronous, so a double click is serialized and the
 // second one hits the duplicate-contract guard (409).
 // Errors: { error: <Arabic>, code }
@@ -3064,20 +3167,32 @@ app.post('/api/reception/sales', requireAuth, authorizeRoles('reception', 'admin
   const lead = db.prepare(`SELECT user_id FROM lead_profiles WHERE user_id = ?`).get(userId);
   if (!lead) return fail(404, 'lead_not_found', 'العميل ده مش موجود');
 
-  // Only a customer who ARRIVED today at this branch (the «زيارة اليوم» list).
-  const checkin = todayCheckin(db, userId, branch);
-  if (!checkin) {
+  // The customer's page sends the purchase day (sale_day); «زيارة اليوم» doesn't.
+  const today = cairoDay();
+  const fromPage = body.sale_day != null && body.sale_day !== '';
+  let saleDay = today;
+  if (fromPage) {
+    const d = parseReceptionSaleDay(body.sale_day, today);
+    if (d.error) return fail(400, d.code, d.error);
+    saleDay = d.day;
+  }
+  const pastDay = saleDay !== today;
+
+  // «زيارة اليوم»: only a customer who ARRIVED today at this branch. The page:
+  // that day's visit when there was one, else a sale with no visit.
+  const checkin = fromPage ? checkinOn(db, userId, branch, saleDay) : todayCheckin(db, userId, branch);
+  if (!checkin && !fromPage) {
     // Never just «confirm it first»: a confirm sends the customer a ManyChat
     // visit message + a Meta event, so it is only for a customer who is here now.
     return fail(409, 'no_visit_today',
       'العميل ده مش متأكد وصوله النهارده في الفرع — لو هو موجود دلوقتي أكّد زيارته الأول، ' +
-      'ولو البيعة من زيارة قبل كده مدير الفرع يسجّلها من صفحة العميل باسم السيلز');
+      'ولو البيعة من يوم تاني دوّر على رقمه فوق وسجّلها من صفحته بتاريخ الشراء');
   }
 
-  // The salesperson linked at THIS visit (not an earlier one) is the default.
+  // The salesperson linked at THIS visit (not an earlier or a later one) is the default.
   const lv = db.prepare(`SELECT * FROM lead_visits WHERE user_id = ? AND branch = ?`).get(userId, branch);
-  const visitRep = lv && repSetThisVisit(lv.sales_rep, lv.sales_rep_set_at, checkin.checked_in_at)
-    ? lv.sales_rep : null;
+  const laterVisit = checkin && pastDay ? nextCheckinAfter(db, userId, branch, checkin) : null;
+  const visitRep = visitRepOf(lv, checkin, laterVisit);
 
   const wanted = (typeof body.sales_rep === 'string' && body.sales_rep.trim()) || visitRep;
   if (!wanted) return fail(400, 'sales_rep_required', 'اختار السيلز اللي البيعة تتحسب له');
@@ -3112,13 +3227,20 @@ app.post('/api/reception/sales', requireAuth, authorizeRoles('reception', 'admin
   const legacyLabel = legacyLabelOf(lines)
     || (products.ids.length ? db.prepare(`SELECT name FROM products WHERE id = ?`).get(products.ids[0])?.name : null) || null;
 
+  // An earlier day: the contract is dated that day (Meta gets that moment
+  // when it is young enough to take it).
+  const createdAt = pastDay ? pastContractTime(saleDay, checkin && checkin.checked_in_at) : null;
+  const createdS = createdAt ? Math.floor(sqlUtcToDate(createdAt).getTime() / 1000) : null;
+  const eventTime = createdS && Date.now() / 1000 - createdS < META_EVENT_MAX_AGE_S ? createdS : undefined;
+
   let linkedVisit = false;
   let purchaseId;
   db.transaction(() => {
     // (a) a visit with no salesperson from THIS visit gets the sale's one
     // (per-visit "bought" counts join pu.rep = v.sales_rep). One that already
-    // has its salesperson from this visit is never moved by a sale.
-    if (!visitRep) {
+    // has its salesperson from this visit is never moved by a sale, and an
+    // earlier visit is never linked over a later one. No visit that day → no link.
+    if (checkin && !visitRep && !laterVisit) {
       linkVisitSales(db, { userId, branch, salesRep: rep, operator: req.user.name });
       linkedVisit = true;
     }
@@ -3126,27 +3248,31 @@ app.post('/api/reception/sales', requireAuth, authorizeRoles('reception', 'admin
     purchaseId = insertPurchaseRows(db, {
       userId, legacyLabel, price, branch, notes, rep, contractNumber, productIds: products.ids, lines,
       enteredBy: req.user.name, enteredById: req.user.id ?? null, enteredByRole: req.user.role,
-      enteredVia: 'reception',
+      enteredVia: 'reception', createdAt,
     });
-    // (b2) he bought: today's «مشي» answer at this branch goes
-    clearLeftOnSale(db, userId, branch);
+    // (b2) he bought: that visit's «مشي» answer at this branch goes
+    if (checkin) clearLeftOnSale(db, userId, branch, checkin);
     // (c) display-only ledger row (not in REVERTABLE_AUDIT_TABLES)
     auditLog(db, req.user.name, 'reception_sale', userId, {
       table: 'purchases', where: { id: purchaseId }, row: null,
       rep, branch, contract_number: contractNumber,
+      ...(fromPage ? { sale_day: saleDay, visit_that_day: !!checkin } : {}),
     });
   })();
 
   console.log(`💰 PURCHASE (reception ${req.user.name}): user:${userId} contract:${contractNumber} ` +
-    `price:${price ?? '?'} rep:${rep} branch:${branch}${linkedVisit ? ' (visit linked)' : ''}`);
+    `price:${price ?? '?'} rep:${rep} branch:${branch}${linkedVisit ? ' (visit linked)' : ''}` +
+    (pastDay ? ` day:${saleDay}${checkin ? '' : ' (no visit that day)'}` : ''));
 
   afterPurchase(db, req, {
     userId, purchaseId, rep, branch, price, contractNumber, viaReception: true,
+    saleDay: pastDay ? saleDay : null, eventTime,
   });
 
   return res.json({
     ok: true, purchase_id: purchaseId, lead_class: 'purchased',
     rep, branch, contract_number: contractNumber, linked_visit: linkedVisit,
+    sale_day: saleDay, visit_that_day: !!checkin,
   });
  } catch (err) {
   console.error('[reception/sales] failed:', err && err.message);
@@ -5793,11 +5919,20 @@ function typicalSaleValue(db) {
 // db.transaction, so a failure never leaves a counted sale without its items.
 //   p: { userId, legacyLabel, price, branch, notes, rep, contractNumber, productIds,
 //        enteredBy, enteredById, enteredByRole, enteredVia }  → purchaseId
+// p.createdAt ('YYYY-MM-DD HH:MM:SS' UTC, optional): a contract of an EARLIER
+// day (reception's late sale, 2026-12-14) — created_at is that day and
+// recorded_at the typing moment, the same pair a manager's date edit leaves.
 function insertPurchaseRows(db, p) {
-  const r = db.prepare(`INSERT INTO purchases (user_id, product_id, price, branch, notes, rep, contract_number,
+  const r = p.createdAt
+    ? db.prepare(`INSERT INTO purchases (user_id, product_id, price, branch, notes, rep, contract_number,
+                    entered_by, entered_by_id, entered_by_role, entered_via, created_at, recorded_at)
+                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))`)
+      .run(p.userId, p.legacyLabel, p.price, p.branch, p.notes, p.rep, p.contractNumber,
+           p.enteredBy, p.enteredById, p.enteredByRole, p.enteredVia, p.createdAt)
+    : db.prepare(`INSERT INTO purchases (user_id, product_id, price, branch, notes, rep, contract_number,
                           entered_by, entered_by_id, entered_by_role, entered_via) VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(p.userId, p.legacyLabel, p.price, p.branch, p.notes, p.rep, p.contractNumber,
-         p.enteredBy, p.enteredById, p.enteredByRole, p.enteredVia);
+      .run(p.userId, p.legacyLabel, p.price, p.branch, p.notes, p.rep, p.contractNumber,
+           p.enteredBy, p.enteredById, p.enteredByRole, p.enteredVia);
   const ins = db.prepare(`INSERT INTO purchase_items (purchase_id, product_id) VALUES (?, ?)`);
   for (const pid of p.productIds) ins.run(r.lastInsertRowid, pid);
   if (p.lines && p.lines.length) writePurchaseLines(db, Number(r.lastInsertRowid), p.lines);
@@ -5805,6 +5940,8 @@ function insertPurchaseRows(db, p) {
   db.prepare(`UPDATE lead_profiles SET lead_class = 'purchased',
       purchased_at = CASE WHEN purchased_at IS NULL THEN datetime('now') ELSE purchased_at END,
       last_activity = datetime('now') WHERE user_id = ?`).run(p.userId);
+  // purchased_at = the first contract's date, an earlier day's contract included
+  if (p.createdAt) syncPurchasedAt(db, p.userId);
   return Number(r.lastInsertRowid);
 }
 // What follows a recorded sale, AFTER the commit, in this order:
@@ -5968,7 +6105,10 @@ async function sendMessagingPurchaseFor(db, { userId, purchaseId, value, eventTi
     return { outcome: 'skipped', detail: 'error' };
   }
 }
-function afterPurchase(db, req, { userId, purchaseId, rep, branch, price, contractNumber, viaReception, creditedByOther = false }) {
+// saleDay / eventTime: a contract of an earlier day (reception's page sale) —
+// the notification says so; eventTime (UNIX s) is that moment for Meta.
+function afterPurchase(db, req, { userId, purchaseId, rep, branch, price, contractNumber, viaReception, creditedByOther = false,
+                                  saleDay = null, eventTime }) {
   // Meta's Purchase (the response has already gone): it waits at most
   // PURCHASE_ESTIMATE_WAIT_MS for the sale's estimate and goes with
   // purchaseValueFor (the estimate, else the typical sale). The typed amount
@@ -5987,9 +6127,9 @@ function afterPurchase(db, req, { userId, purchaseId, rep, branch, price, contra
       console.log(`[meta-capi] purchase ${purchaseId} deleted before its Purchase — not sent`);
       return;
     }
-    try { sendPurchaseEvent(capiLead, { userId, purchaseId, value }); }
+    try { sendPurchaseEvent(capiLead, { userId, purchaseId, value, eventTime }); }
     catch (err) { console.error('[meta-capi] Purchase failed:', err && err.message); }
-    sendMessagingPurchaseFor(db, { userId, purchaseId, value });   // never rejects
+    sendMessagingPurchaseFor(db, { userId, purchaseId, value, eventTime });   // never rejects
   };
   const timer = setTimeout(() => sendOnce(purchaseValueFor(null, db)), PURCHASE_ESTIMATE_WAIT_MS);
   if (typeof timer.unref === 'function') timer.unref();
@@ -6010,7 +6150,8 @@ function afterPurchase(db, req, { userId, purchaseId, rep, branch, price, contra
     `تم إغلاق تعاقد جديد (عقد: ${contractNumber || '—'}) بقيمة ` +
     `${new Intl.NumberFormat('en-US').format(Number(price) || 0)} ج.م بواسطة ` +
     `${rep || '؟'} في فرع ${branch || '—'}` +
-    (viaReception ? ` — اتسجّل من الاستقبال بواسطة ${req.user?.name || '؟'}`
+    (viaReception ? ` — اتسجّل من الاستقبال بواسطة ${req.user?.name || '؟'}` +
+      (saleDay ? ` (بيعة يوم ${saleDay} اتسجّلت بعدها)` : '')
       : creditedByOther ? ` — سجّلها ${req.user?.name || '؟'} باسم السيلز` : '') +
     (customWords.length ? ` — فيه قطع مش في الكتالوج: ${customWords.join(' + ')}` : ''));
 
