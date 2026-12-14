@@ -656,6 +656,25 @@ function initializeDatabase(dbPath = DB_PATH) {
     CREATE INDEX IF NOT EXISTS idx_visit_outcomes_user ON visit_outcomes(user_id);
   `);
 
+  // anonymous_visits (owner 2026-12-14: «الريسبشن يقدر يسجل زيارة بدون بيانات
+  // للعميل اللي مرضاش يسيب بياناته ... نعرف كام واحد فعليا دخل الفرع»): one row
+  // per person who came in and left no name or phone — a count only. No
+  // customer, no lead, no Meta / ManyChat event; never in the visitors, the
+  // closing rate or the funnel (honest.anonymousVisits counts it apart).
+  //   visit_day   — Cairo day 'YYYY-MM-DD' (JS Intl)
+  //   recorded_by — users.name of who tapped it
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS anonymous_visits (
+      id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch         TEXT NOT NULL,
+      visit_day      TEXT NOT NULL,
+      created_at     DATETIME NOT NULL DEFAULT (datetime('now')),
+      recorded_by    TEXT,
+      recorded_by_id INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_anonymous_visits_branch_day ON anonymous_visits(branch, visit_day);
+  `);
+
   // branch_customer_followups: live follow-up state per (branch, user_id).
   // The branch manager assigns the customer to a sales rep; that sales rep
   // (or the manager) then marks the follow-up done and writes a call summary.
