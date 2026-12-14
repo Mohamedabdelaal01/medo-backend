@@ -345,6 +345,25 @@ module.exports = function makeHonestNumbers({ cairoDay, cairoDayBoundsSql, sqlUt
     };
   }
 
+  // People who came in and left no data (anonymous_visits, 2026-12-14): a
+  // count apart — never visitors, never in the closing rate or the funnel.
+  // Their Cairo day is stored (visit_day). → { total, by_branch: [{ branch, visits }] }
+  function anonymousVisits(db, { from, to, branch }) {
+    const where = []; const params = [];
+    if (from) { where.push('visit_day >= ?'); params.push(from); }
+    if (to)   { where.push('visit_day <= ?'); params.push(to); }
+    const rows = db.prepare(`SELECT branch, COUNT(*) AS n FROM anonymous_visits
+                             ${where.length ? 'WHERE ' + where.join(' AND ') : ''} GROUP BY branch`).all(...params);
+    const byBranch = new Map();
+    for (const r of rows) {
+      const b = nb(r.branch) || 'no_branch';
+      if (branch && b !== nb(branch)) continue;
+      byBranch.set(b, (byBranch.get(b) || 0) + r.n);
+    }
+    let total = 0; for (const n of byBranch.values()) total += n;
+    return { total, by_branch: [...byBranch].map(([b, n]) => ({ branch: b, visits: n })).sort((a, b) => b.visits - a.visits) };
+  }
+
   // Every contract written in the range, by its own Cairo day — chat or walk-in,
   // whichever view the page is on: «قيمة البيع في الأسبوع» is always this.
   function rangeSales(facts, from, to) {
@@ -534,6 +553,6 @@ module.exports = function makeHonestNumbers({ cairoDay, cairoDayBoundsSql, sqlUt
     return { rows: kept, hidden };
   }
 
-  return { WALKIN_EVENT, CHAT_EVENT, isDay, rangeSql, weekOf, addDays, dayOf, homeFunnel, periodVisits, weekly, build, chatTotals,
+  return { WALKIN_EVENT, CHAT_EVENT, isDay, rangeSql, weekOf, addDays, dayOf, homeFunnel, periodVisits, anonymousVisits, weekly, build, chatTotals,
     salesByRep, branchPeriod, normBranch: nb, sellers, hideStopped, SELLER_ROLES };
 };

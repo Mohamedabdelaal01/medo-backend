@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-14-reception-page-sale';
+const BUILD_VERSION = '2026-12-14-anonymous-visits';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -2895,6 +2895,56 @@ app.get('/api/reception/today-visits', requireAuth, authorizeRoles('reception', 
   });
 
   return res.json({ branch, day, count: visits.length, visits });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// «زيارة من غير بيانات» (owner 2026-12-14: «عايز بقا الريسبشن يقدر يسجل زيارة
+// بدون بيانات للعميل اللي مرضاش يسيب بياناته ... علشان بس للعلم بالشئ نعرف كام
+// واحد فعليا دخل الفرع»): one tap = one person who came in and left no name or
+// phone. A count only (anonymous_visits): no customer, no lead, no Meta event,
+// no ManyChat message, never in the visitors / closing rate / funnel
+// (honest.anonymousVisits counts it apart).
+//   GET    /api/reception/anonymous-visits       → { branch, day, count } today
+//   POST   /api/reception/anonymous-visits       → +1 → { ok, id, branch, day, count }
+//   DELETE /api/reception/anonymous-visits/last  → takes back the branch's
+//          latest one of TODAY (a tap by mistake) → { ok, removed, count }
+//   reception / faisal + nasr_city managers → own branch; admin → ?branch= / body.branch.
+// ════════════════════════════════════════════════════════════════════════════
+function anonymousBranch(req, res) {
+  if (denyNonReceptionManager(req, res)) return null;
+  const pick = (v) => (typeof v === 'string' && v.trim()) || null;
+  const branch = actsAsReception(req)
+    ? (req.user.branch || null)
+    : (pick(req.body && req.body.branch) || pick(req.query.branch));
+  if (!branch) { res.status(400).json({ error: 'اختار الفرع', code: 'branch_required' }); return null; }
+  return branch;
+}
+const anonymousToday = (db, branch, day) =>
+  db.prepare(`SELECT COUNT(*) AS n FROM anonymous_visits WHERE branch = ? AND visit_day = ?`).get(branch, day).n;
+app.get('/api/reception/anonymous-visits', requireAuth, authorizeRoles('reception', 'admin', 'branch_manager'), (req, res) => {
+  const branch = anonymousBranch(req, res);
+  if (!branch) return;
+  const day = cairoDay();
+  return res.json({ branch, day, count: anonymousToday(getDb(), branch, day) });
+});
+app.post('/api/reception/anonymous-visits', requireAuth, authorizeRoles('reception', 'admin', 'branch_manager'), (req, res) => {
+  const branch = anonymousBranch(req, res);
+  if (!branch) return;
+  const db = getDb();
+  const day = cairoDay();
+  const id = Number(db.prepare(`INSERT INTO anonymous_visits (branch, visit_day, recorded_by, recorded_by_id) VALUES (?, ?, ?, ?)`)
+    .run(branch, day, req.user.name || null, req.user.id ?? null).lastInsertRowid);
+  console.log(`👤 ANONYMOUS VISIT (${req.user.name}): branch:${branch} day:${day}`);
+  return res.json({ ok: true, id, branch, day, count: anonymousToday(db, branch, day) });
+});
+app.delete('/api/reception/anonymous-visits/last', requireAuth, authorizeRoles('reception', 'admin', 'branch_manager'), (req, res) => {
+  const branch = anonymousBranch(req, res);
+  if (!branch) return;
+  const db = getDb();
+  const day = cairoDay();
+  const last = db.prepare(`SELECT id FROM anonymous_visits WHERE branch = ? AND visit_day = ? ORDER BY id DESC LIMIT 1`).get(branch, day);
+  if (last) db.prepare(`DELETE FROM anonymous_visits WHERE id = ?`).run(last.id);
+  return res.json({ ok: true, removed: !!last, branch, day, count: anonymousToday(db, branch, day) });
 });
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -9263,6 +9313,8 @@ app.get('/api/admin/kpis', requireAuth, requireRole('admin'), (req, res) => {
 
   // Visitors (and buyers among them) — every check-in day, Cairo.
   const pv = honest.periodVisits(db, { from, to, branch: branch || null });
+  // People who came in and left no data (2026-12-14): apart, never in the rate.
+  const anon = honest.anonymousVisits(db, { from, to, branch: branch || null });
 
   // Target progress — strictly the CURRENT Cairo month: this month's
   // target vs contracts this month (independent of the filter range).
@@ -9302,6 +9354,8 @@ app.get('/api/admin/kpis', requireAuth, requireRole('admin'), (req, res) => {
     visit_count:      pv.checkins,
     bought_of_visitors: pv.bought_of_visitors,
     closing_rate:     pv.visitors ? Math.round((pv.bought_of_visitors / pv.visitors) * 100) : 0,
+    anonymous_visits: anon.total,               // came in, left no data — not in total_visits
+    anonymous_by_branch: anon.by_branch,
     target,                                     // a CONTRACTS target now
     target_month:     curMonth,
     month_revenue:    monthRev,
