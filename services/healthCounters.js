@@ -5,7 +5,7 @@
 //   test_events    — test-mode intake requests by known event_type (else "other"), with how
 //                    many carried a phone (present/absent only, never the value);
 //   manychat_api   — real ManyChat API calls (getInfo / setCustomField / addTag /
-//                    sendFlow): ok, and failed by HTTP status or error code
+//                    sendFlow / sendContent): ok, and failed by HTTP status or error code
 //                    (getInfo: ok only with a readable timestamp, else no_value);
 //   window_skips   — sends the 24 h window guard stopped, by site and reason;
 //   lead_rule      — CAPI Leads not fired because the phone already sits on
@@ -15,7 +15,7 @@
 //                    known event_type (else "other"); a request with a phone is never one.
 // Reset on every restart (a Railway redeploy) — they are a since-boot view.
 
-const API_NAMES = ['getInfo', 'setCustomField', 'addTag', 'sendFlow'];
+const API_NAMES = ['getInfo', 'setCustomField', 'addTag', 'sendFlow', 'sendContent'];
 // test_events keys are capped (review r2): /api/events is public, so an
 // unknown event_type goes into "other" and can't grow memory or /health.
 const KNOWN_EVENT_TYPES = new Set([
@@ -64,7 +64,7 @@ function countTestEvent(type, phonePresent) {
   if (phonePresent) row.phone_present++;
 }
 
-// name: one of API_NAMES (others are ignored — removeTag / sendContent are not
+// name: one of API_NAMES (others are ignored — removeTag is not
 // part of the guard's proof). error: 'http_401', 'timeout', 'missing_api_key', …
 function countManyChatApi(name, ok, error) {
   const row = state.manychat_api[name];

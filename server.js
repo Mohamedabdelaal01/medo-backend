@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-14-anonymous-visits';
+const BUILD_VERSION = '2026-12-22-bot-send';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -35,6 +35,7 @@ const { guardedSendFlow, SKIP_MESSAGES_AR } = require('./services/windowGuard');
 const { createPhoneMasker } = require('./services/phoneMask');
 const visitIntent           = require('./services/visitIntent');
 const grandCatalog          = require('./services/grandCatalog');
+const botSend               = require('./services/botSend');
 const { requireAuth, requireRole, authorizeRoles, signSessionToken,
         rotateJwtSecretOnce, jwtRotated, ROTATED_FLAG } = require('./middleware/auth');
 
@@ -684,6 +685,16 @@ function plannedDayDate(norm, now = new Date()) {
   const [y, m, d] = today.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
 }
+
+// ── POST /api/bot/send-text — the prices system's bot, a text sent later ─────
+// (2026-12-22) Machine to machine: Bearer CRM_CATALOG_SECRET. services/botSend.js.
+app.post('/api/bot/send-text', async (req, res) => {
+  const auth = botSend.checkBearer(req.headers.authorization);
+  if (auth !== 'ok') return res.status(auth === 'not_configured' ? 503 : 401).json({ error: auth });
+  const body = botSend.readBody(req.body);
+  if (!body.ok) return res.status(body.status).json({ error: body.error });
+  res.json(await botSend.sendTexts(getDb(), body.value));
+});
 
 // ════════════════════════════════════════════════════════════════════════════
 // POST /api/events — Main Webhook Receiver
