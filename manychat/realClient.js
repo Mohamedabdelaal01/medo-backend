@@ -11,6 +11,7 @@ const GETINFO_TIMEOUT_MS = 4000;
 // endpoint → the /health counter name (C1.12). Others are not counted.
 const COUNTED = {
   '/sending/sendFlow': 'sendFlow',
+  '/sending/sendContent': 'sendContent',
   '/subscriber/setCustomFieldByName': 'setCustomField',
   '/subscriber/addTagByName': 'addTag',
   // getInfo is counted by realClient.getInfo itself: ok only for a valid
@@ -180,6 +181,19 @@ const realClient = {
   // answers error 100 since 2026-04-27) and nothing called it. Messages go out
   // as ManyChat flows only (sendFlow, inside the 24 h window). Do not add a
   // free-text sender back with a message tag.
+  //
+  // 2026-12-22 — sendTexts: plain texts with NO tag, for services/botSend.js
+  // only (minutes after the customer wrote). Dynamic Block v2; Instagram needs
+  // its content type.
+  async sendTexts({ user_id, channel, texts }) {
+    const content = { messages: texts.map(text => ({ type: 'text', text })), actions: [], quick_replies: [] };
+    const r = await apiPost('/sending/sendContent', {
+      subscriber_id: user_id,
+      data: { version: 'v2', content: channel === 'ig' ? { type: 'instagram', ...content } : content },
+    });
+    // counted ok only when ManyChat itself says success
+    return count('/sending/sendContent', r.ok && r.data?.status !== 'success' ? { ...r, ok: false, error: 'no_success' } : r);
+  },
   async setCustomField({ user_id, field, value }) {
     return apiCall('/subscriber/setCustomFieldByName', {
       subscriber_id: user_id,

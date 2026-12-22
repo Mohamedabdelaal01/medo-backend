@@ -29,6 +29,10 @@ const mockClient = {
     log('sendFlow', { user_id, flow_id });
     return { ok: true, mocked: true };
   },
+  async sendTexts({ user_id, channel, texts }) {
+    log('sendTexts', { user_id, channel, texts: texts.length });
+    return { ok: true, mocked: true };
+  },
   async setCustomField({ user_id, field, value }) {
     log('setCustomField', { user_id, field, value });
     return { ok: true, mocked: true };

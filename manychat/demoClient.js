@@ -21,6 +21,7 @@ const demoClient = {
     return { ok: false, id: null, page_id: null, ig_id: null, error: 'demo' };
   },
   async sendFlow()       { return skipped('sendFlow'); },
+  async sendTexts()      { return skipped('sendTexts'); },
   async setCustomField() { return skipped('setCustomField'); },
   async addTag()         { return skipped('addTag'); },
   async removeTag()      { return skipped('removeTag'); },
