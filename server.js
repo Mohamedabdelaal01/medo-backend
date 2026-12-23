@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-23-branch-pages';
+const BUILD_VERSION = '2026-12-23-model-colours';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -7995,10 +7995,11 @@ app.get('/api/analytics', requireAuth, requireRole('admin'), (req, res) => {
       WHERE 1=1 ${purR.clause}
         ${branchClause} ${campaignClause}
       UNION ALL
-      SELECT CASE WHEN pl.kind = 'set' AND pl.variant_id IS NULL THEN 'model:' || pl.model_id
-                  WHEN pl.kind = 'set' THEN 'set:' || pl.variant_id
+      SELECT CASE WHEN pl.kind = 'set' THEN 'model:' || COALESCE(pl.model_id, pl.variant_id)
                   ELSE 'piece:' || pl.variant_id END,
-             COALESCE(NULLIF(pl.title, ''), pl.model_title, '—'),
+             -- a model's colours are one product here (ركنة كارما, 2026-12-23): its name, not «ركنة كارما — بيج»
+             CASE WHEN pl.kind = 'set' THEN COALESCE(NULLIF(pl.model_title, ''), NULLIF(pl.title, ''), '—')
+                  ELSE COALESCE(NULLIF(pl.title, ''), pl.model_title, '—') END,
              COALESCE(NULLIF(TRIM(pl.category_ar), ''), 'بدون فئة'),
              pl.qty,
              pur.user_id,
