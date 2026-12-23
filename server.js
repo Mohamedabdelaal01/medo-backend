@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-22-bot-send';
+const BUILD_VERSION = '2026-12-23-branch-pages';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -30,6 +30,8 @@ const { syncLeadClass }    = require('./services/tagging');
 const { sendMetaEvent, leadEventId, sendMessagingPurchase, sendMessagingEvent, msgMode } = require('./services/metaCapi');
 const { callAi, getAiConfig, extractJson, isAllowedAiBaseUrl } = require('./services/ai');
 const { getManyChatClient }= require('./manychat/client');
+const manychatPages = require('./manychat/pages');
+const pageBranch    = require('./services/pageBranch');
 const counters             = require('./services/healthCounters');
 const { guardedSendFlow, SKIP_MESSAGES_AR } = require('./services/windowGuard');
 const { createPhoneMasker } = require('./services/phoneMask');
@@ -760,7 +762,10 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
     // why he looks hot. Shown on the lead page; never scored.
     bot_interest,
     bot_reason,
+    // whose ManyChat account he is in (manychat/pages.js): one of Grand's pages, else ignored
+    page_id: rawPageId,
   } = req.body;
+  const pageId = manychatPages.knownPageId(rawPageId);
 
   // Derive first/last name. Prefer explicit first_name/last_name; otherwise split
   // full_name → first word = first, the rest = last (matches metaCapi splitName).
@@ -792,7 +797,7 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
     'campaign_source','ad_id','visit_code','phone','product','category',
     'last_name','gender','locale','timezone','last_input_text','subscribed_at',
     'growth_tool_id','source','branch','event_id','platform',
-    'full_name','ig_username','psid','test','bot_interest','bot_reason',
+    'full_name','ig_username','psid','test','bot_interest','bot_reason','page_id',
   ]);
   const extraFields = {};
   for (const k of Object.keys(req.body || {})) {
@@ -890,6 +895,8 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
   // ── 4c. R1 — one branch_selected per user and branch per 6 hours ──────
   // A repeat inside 6 h adds no row and no points; a NEW phone it carries is
   // still stored (and the Lead rule applies to it).
+  // The branch he names himself replaces his page's own (services/pageBranch.js).
+  if (event_type === 'branch_selected' && intakeBr) pageBranch.undoPageBranch(db, user_id, intakeBr);
   if (event_type === 'branch_selected') {
     const repeat = db.prepare(`
       SELECT 1 FROM events
@@ -1074,6 +1081,7 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
       bot_interest        = COALESCE(?, bot_interest),
       bot_reason          = COALESCE(?, bot_reason),
       bot_at              = CASE WHEN ? IS NOT NULL OR ? IS NOT NULL THEN datetime('now') ELSE bot_at END,
+      page_id             = COALESCE(page_id, ?),   -- a contact never moves to another page
       last_activity       = datetime('now')
     WHERE user_id = ?
   `).run(
@@ -1105,6 +1113,7 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
     igHandle,
     extraFieldsJson,
     botInterest, botReason, botInterest, botReason,
+    pageId,
     user_id
   );
 
@@ -1156,6 +1165,9 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
     throw e; // anything else → global error handler returns clean 500
   }
 
+  // ── 9b. A number from a branch's own page, no branch named → that branch ─
+  const routedBranch = pageBranch.routeToPageBranch(db, user_id, (b) => intakeBranch(b, { db }) === b);
+
   // ── 10. Log transition alerts ─────────────────────────────────────────
   const alreadyAdvanced = ['hot', 'visited', 'purchased', 'converted'].includes(profile.lead_class);
   if (newLeadClass === 'hot' && !alreadyAdvanced) {
@@ -1174,13 +1186,13 @@ app.post('/api/events', validateSecret, validatePayload, rateLimiter, (req, res)
   const firstBranch =
     ['warm', 'hot'].includes(newLeadClass) &&
     !profile.preferred_branch &&
-    !!detectedBranch;
+    !!(detectedBranch || routedBranch);
   if (
     (becameQualified || firstBranch) &&
     !profile.assigned_rep &&
     getSetting('auto_assign_enabled', 'true') === 'true'
   ) {
-    autoAssignLead(db, user_id, first_name, detectedBranch);
+    autoAssignLead(db, user_id, first_name, detectedBranch || routedBranch);
   }
 
   // Alert on transition into visited (new) or legacy converted
@@ -1631,12 +1643,7 @@ function unroutedLeads(db, days) {
       GROUP BY user_id
     ) r
     JOIN lead_profiles lp ON lp.user_id = r.user_id
-    WHERE EXISTS (SELECT 1 FROM lead_phones ph WHERE ph.user_id = lp.user_id)
-      AND NOT EXISTS (SELECT 1 FROM events b WHERE b.user_id = lp.user_id AND b.event_type = 'branch_selected')
-      AND NOT EXISTS (SELECT 1 FROM events l WHERE l.user_id = lp.user_id AND l.event_type = 'location_request'
-                      AND NULLIF(TRIM(COALESCE(l.branch, '')), '') IS NOT NULL)
-      AND NOT EXISTS (SELECT 1 FROM lead_visits v WHERE v.user_id = lp.user_id)
-      AND COALESCE(lp.manychat_source, '') != 'walkin'
+    WHERE ${pageBranch.NO_BRANCH_WHERE}
     ORDER BY r.last_request_at DESC
     LIMIT 300
   `).all(`-${days} days`);
@@ -8274,9 +8281,9 @@ app.get('/api/integration-status', requireAuth, requireRole('admin'), (req, res)
   });
 });
 
-app.put('/api/settings/:key', requireAuth, requireRole('admin'), (req, res) => {
+app.put('/api/settings/:key', requireAuth, requireRole('admin'), async (req, res) => {
   const { key }   = req.params;
-  const { value } = req.body || {};
+  let { value } = req.body || {};
   if (value === undefined || value === null) {
     return res.status(400).json({ error: 'value is required' });
   }
@@ -8305,10 +8312,22 @@ app.put('/api/settings/:key', requireAuth, requireRole('admin'), (req, res) => {
     return res.status(400).json({ error: 'base_url_not_allowed',
       message: 'الرابط لازم يبدأ بـ https://api.z.ai/ أو https://open.bigmodel.cn/ — أو سيبه فاضي للافتراضي' });
   }
+  // A branch page's ManyChat key (2026-12-23): kept only when ManyChat says it
+  // is that page's; empty clears it.
+  const page = manychatPages.pageOfSetting(key);
+  if (page === null) return res.status(400).json({ error: 'page_unknown', message: 'الصفحة دي مش من صفحات الفروع' });
+  if (page) {
+    value = String(value).trim().replace(/^Bearer\s+/i, '');
+    if (value && !isDemoContext()) {
+      const check = await manychatPages.checkPageKey(page, value);
+      if (!check.ok) return res.status(check.status).json({ error: check.error, message: check.message });
+    }
+  }
   db.prepare(`
     INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `).run(key, String(value));
+  if (page) require('./manychat/realClient').forgetPages();
   return res.json({ ok: true });
 });
 
@@ -9671,6 +9690,7 @@ app.get('/health', (req, res) => {
     counters_since: c.since,
     test_events:    c.test_events,
     manychat_api:   c.manychat_api,
+    manychat_pages: manychatPages.pagesSnapshot(getLiveDb()),   // the branch pages' keys: set or not
     window_skips:   c.window_skips,
     lead_rule:      c.lead_rule,
     branch_repeats: c.branch_repeats,

@@ -25,6 +25,7 @@
  */
 const crypto = require('crypto');
 const { blockInDemo } = require('./outbound');
+const { branchPageOf } = require('../manychat/pages');
 
 const API_VERSION = 'v25.0';
 const LEAD_EVENT_SOURCE = 'Grand Furniture CRM';
@@ -437,7 +438,8 @@ async function sendMessagingEvent({ eventName, eventId, ids, value, eventTime },
     if (m === 'test' && !cfg.testCode) return { outcome: 'skipped', detail: 'no_test_code' };
     const built = buildMessagingEvent({
       eventName, eventId,
-      ids: ids && { ...ids, pageId: cfg.pageId || ids.pageId, igAccountId: cfg.igAccountId || ids.igAccountId },
+      // a branch's own page (2026-12-23): his page-scoped id is that page's, never META_PAGE_ID's
+      ids: ids && { ...ids, pageId: branchPageOf(ids.pageId) ? ids.pageId : cfg.pageId || ids.pageId, igAccountId: cfg.igAccountId || ids.igAccountId },
       value, eventTime,
     });
     if (built.skip) return { outcome: 'skipped', detail: built.skip };

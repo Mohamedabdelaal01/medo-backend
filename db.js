@@ -164,6 +164,9 @@ function initializeDatabase(dbPath = DB_PATH) {
     `bot_interest     TEXT`,
     `bot_reason       TEXT`,
     `bot_at           DATETIME`,
+    // Whose ManyChat account he is in (manychat/pages.js): the Facebook page id.
+    // NULL = not known (every customer before 2026-12-23) → main's key first.
+    `page_id          TEXT`,
   ]) {
     try {
       db.exec(`ALTER TABLE lead_profiles ADD COLUMN ${col}`);
