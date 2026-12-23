@@ -510,7 +510,10 @@ function quoteFromCatalog(cat, reqLines) {
     let priced = null;
     if (l.model_id) {
       const m = byModel.get(l.model_id);
-      if (m && Array.isArray(m.set) && m.set.length > 1) { complete = false; return warn('ambiguous_model'); }
+      // several rows at ONE price = the model's colours (ركنة كارما, 2026-12-23): a line that names none is still priced
+      if (m && Array.isArray(m.set) && m.set.length > 1 && !m.set.every(r => r && num(r.price) != null && cents(r.price) === cents(m.set[0].price))) {
+        complete = false; return warn('ambiguous_model');
+      }
       const row = m && Array.isArray(m.set) ? m.set[0] : null;
       if (m && row && num(row.price) != null && row.price > 0) priced = { kind: 'set', model: m, price: row.price, isPublic: m.is_public !== false };
     } else if (l.variant_id) {
@@ -673,6 +676,8 @@ function cleanModel(m, { withPrice, withNote }) {
     o.set = (Array.isArray(m.set) ? m.set : []).filter(isObj).map(r => ({ variant_id: str(r.variant_id), title: str(r.title) || '', price: num(r.price), available: bool(r.available) !== false }));
   } else {
     o.set_count = Array.isArray(m.set) ? m.set.length : 0;
+    // a model in several colours: which ones, without prices (staff pick the colour on the contract)
+    if (o.set_count > 1) o.set_options = m.set.filter(isObj).map(r => ({ variant_id: str(r.variant_id), title: str(r.title) || '' })).filter(r => r.variant_id);
   }
   if (withNote) {
     const n = isObj(m.sales_note) && typeof m.sales_note.text === 'string' && m.sales_note.text.trim()
