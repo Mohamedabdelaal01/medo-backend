@@ -129,12 +129,12 @@ async function postWith(apiKey, endpoint, payload) {
 // Content-Type. Same 10 s timeout, same never-throws { ok, data, error } shape,
 // same «Missing API Key» short-cut. The answer of getInfo is a customer's
 // profile, so it is NEVER logged — failures log the endpoint and status only.
-async function apiGet(endpoint, query, timeoutMs = 10000) {
-  return count(endpoint, await apiGetRaw(endpoint, query, timeoutMs));
+async function apiGet(endpoint, query, timeoutMs = 10000, pageId = null) {
+  return count(endpoint, await apiGetRaw(endpoint, query, timeoutMs, pageId));
 }
-async function apiGetRaw(endpoint, query, timeoutMs = 10000) {
+async function apiGetRaw(endpoint, query, timeoutMs = 10000, pageId = null) {
   if (blockInDemo('manychat.get')) return { ok: false, data: null, error: 'demo' };
-  return withKey(query && query.subscriber_id, null, endpoint, (apiKey) => getWith(apiKey, endpoint, query, timeoutMs));
+  return withKey(query && query.subscriber_id, pageId, endpoint, (apiKey) => getWith(apiKey, endpoint, query, timeoutMs));
 }
 async function getWith(apiKey, endpoint, query, timeoutMs) {
   const qs = Object.entries(query || {})
@@ -171,12 +171,12 @@ const realClient = {
   mode: 'real',
   // { ok, last_interaction, ig_last_interaction, error } — the raw strings;
   // windowGuard parses them (with their offset only).
-  async getInfo({ user_id }) {
+  async getInfo({ user_id, page_id = null }) {
     const fail = (error) => {
       counters.countManyChatApi('getInfo', false, error);
       return { ok: false, last_interaction: null, ig_last_interaction: null, error };
     };
-    const r = await apiGet('/subscriber/getInfo', { subscriber_id: user_id }, GETINFO_TIMEOUT_MS);
+    const r = await apiGet('/subscriber/getInfo', { subscriber_id: user_id }, GETINFO_TIMEOUT_MS, page_id);
     if (!r.ok) return fail(r.error);
     const d = r.data;
     if (!d || d.status !== 'success' || !d.data || typeof d.data !== 'object') return fail('no_value');
@@ -221,7 +221,7 @@ const realClient = {
   // free-text sender back with a message tag.
   //
   // 2026-12-22 — sendTexts: plain texts with NO tag, for services/botSend.js
-  // only (minutes after the customer wrote). Dynamic Block v2; Instagram needs
+  // only (inside the 24 h window it checks). Dynamic Block v2; Instagram needs
   // its content type.
   async sendTexts({ user_id, page_id, channel, texts }) {
     const content = { messages: texts.map(text => ({ type: 'text', text })), actions: [], quick_replies: [] };
