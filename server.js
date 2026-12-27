@@ -14,7 +14,7 @@ const { getDb, getLiveDb,
 // deploy checks, GET /health) can confirm production runs the latest code.
 // Declared here (not next to /health) because the boot backup below names its
 // pre-migration copy after it.
-const BUILD_VERSION = '2026-12-24-next-day';
+const BUILD_VERSION = '2026-12-27-sales-summary';
 // Phase 0: a copy of the live DB BEFORE this boot's migrations (first boot of
 // each version) + the day's copy — /data/backups, see services/backup.js.
 const backup = require('./services/backup');
@@ -221,6 +221,7 @@ function cairoHHMM(d) { const p = cairoParts(d); return `${p.hour}:${p.minute}`;
 // «أرقام حقيقية» (2026-11-22): what every analytics step counts — Cairo days,
 // people not events, walk-ins never a chat step (services/honestNumbers.js).
 const honest = require('./services/honestNumbers')({ cairoDay, cairoDayBoundsSql, sqlUtcToDate, normalizeBranch });
+const salesSummaryLog = require('./services/salesSummary');
 // The moment a sale was TYPED (2026-11-25): a contract's date (created_at) can
 // be corrected by its branch manager / the admin; recorded_at keeps the typing
 // moment then (NULL = never re-dated → created_at). Analytics and the reception
@@ -6022,17 +6023,26 @@ function insertPurchaseRows(db, p) {
 //   3) the ManyChat purchase flow (Event-Triggered Flow: Purchase Made)
 // Meta's Purchase for one sale: the same event_id (purchase_<id>) on every
 // send, so Meta dedups a resend. opts.eventTime (UNIX s) for a backfilled sale.
+// `phones` (2026-12-27): every number the customer has with us — the profile's
+// first, then lead_phones in the order they came (the chat's number, the one
+// reception typed, a manager's) — so Meta can find the person by whichever one
+// is on his Facebook account. Only the Purchase sends them all.
 function capiLeadOf(db, userId) {
-  return db.prepare(`
+  const lead = db.prepare(`
       SELECT COALESCE(lp.phone, (SELECT ph.phone FROM lead_phones ph
                                  WHERE ph.user_id = lp.user_id ORDER BY ph.id LIMIT 1)) AS phone,
-             lp.first_name, lp.last_name, lp.gender, lp.preferred_branch
+             lp.phone AS profile_phone, lp.first_name, lp.last_name, lp.gender, lp.preferred_branch
       FROM lead_profiles lp WHERE lp.user_id = ?
     `).get(userId);
+  if (!lead) return lead;
+  const extra = db.prepare(`SELECT phone FROM lead_phones WHERE user_id = ? ORDER BY id`).all(userId).map(r => r.phone);
+  lead.phones = [lead.profile_phone, ...extra].filter(v => v != null && String(v).trim() !== '');
+  delete lead.profile_phone;
+  return lead;
 }
 function sendPurchaseEvent(capiLead, { userId, purchaseId, value, eventTime }) {
   sendMetaEvent('Purchase',
-    { phone: capiLead?.phone, firstName: capiLead?.first_name, lastName: capiLead?.last_name,
+    { phone: capiLead?.phone, phones: capiLead?.phones, firstName: capiLead?.first_name, lastName: capiLead?.last_name,
       gender: capiLead?.gender, branch: capiLead?.preferred_branch, externalId: userId },
     `purchase_${purchaseId}`,
     { value: Number.isFinite(Number(value)) && Number(value) >= 0 ? Math.round(Number(value)) : 0, currency: 'EGP' },
@@ -6243,6 +6253,13 @@ function afterPurchase(db, req, { userId, purchaseId, rep, branch, price, contra
 // PURCHASE_RESEND_WINDOW_H (Meta dedups by event_id within 48 h; older sales
 // get the estimate only, no Meta event). Live DB only; never a demo sale.
 const PURCHASE_BACKFILL_MS = 10 * 60 * 1000;
+// The sales summary log (services/salesSummary.js): how many Cairo days back,
+// and when the first run is after boot (SALES_SUMMARY_FIRST_MS env: tests only).
+const SALES_SUMMARY_DAYS = 35;
+const SALES_SUMMARY_FIRST_MS = (() => {
+  const v = Number(process.env.SALES_SUMMARY_FIRST_MS);
+  return Number.isFinite(v) && v >= 100 && v <= 600000 ? v : 60000;
+})();
 const PURCHASE_RESEND_WINDOW_H = 48;
 const PURCHASE_BACKFILL_BATCH = 200;
 let purchaseBackfillRunning = false;
@@ -10363,6 +10380,17 @@ try {
   setInterval(runBackfill, PURCHASE_BACKFILL_MS).unref();
   // «ابعت اللي فات» (META_MSG_BACKFILL_SINCE): once per (day, mode), after the estimates had a head start.
   setTimeout(() => { try { backfillMessagingEvents(getLiveDb()).catch(() => {}); } catch (e) { console.error('[msg-backfill] not run:', e && e.message); } }, 15000).unref();
+  // The daily sales summary in the log (services/salesSummary.js): the last
+  // SALES_SUMMARY_DAYS Cairo days, a minute after boot and every 6 hours.
+  const runSalesSummary = () => {
+    try {
+      const today = cairoDay();
+      salesSummaryLog.logSalesSummary(getLiveDb(), { fromDay: honest.addDays(today, -(SALES_SUMMARY_DAYS - 1)), toDay: today },
+        { cairoDayBoundsSql, dayOf: honest.dayOf, normalizeBranch, mainPageId: manychatPages.MAIN_PAGE_ID });
+    } catch (e) { console.error('[sales-summary] not run:', e && e.message); }
+  };
+  setTimeout(runSalesSummary, SALES_SUMMARY_FIRST_MS).unref();
+  setInterval(runSalesSummary, 6 * 60 * 60 * 1000).unref();
 }
 
 app.listen(PORT, () => {
