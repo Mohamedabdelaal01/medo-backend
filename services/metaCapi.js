@@ -131,6 +131,20 @@ function eventTimeOf(t) {
   const n = Number(t);
   return Number.isInteger(n) && n <= now && n > now - 7 * 24 * 3600 ? n : now;
 }
+// The ph list of one event: userData.phones (in order, distinct hashes, at most
+// MAX_PHONES) when given, else [hash(userData.phone)]. Unusable numbers dropped.
+const MAX_PHONES = 5;
+function phoneHashes(userData) {
+  const list = Array.isArray(userData.phones) && userData.phones.length ? [userData.phone, ...userData.phones] : [userData.phone];
+  const out = [];
+  for (const raw of list) {
+    const h = hashPhone(raw);
+    if (h && !out.includes(h)) out.push(h);
+    if (out.length >= MAX_PHONES) break;
+  }
+  return out;
+}
+
 function sendMetaEvent(eventName, userData = {}, eventId = undefined, custom = undefined, opts = {}) {
   try {
     if (!process.env.META_PIXEL_ID || !process.env.META_ACCESS_TOKEN) return; // not configured — skip
@@ -140,8 +154,11 @@ function sendMetaEvent(eventName, userData = {}, eventId = undefined, custom = u
 
     // ── user_data: as many matchable identifiers as we have ──────────────────
     const user_data = {};
-    const ph = hashPhone(userData.phone);
-    if (ph) user_data.ph = [ph];                       // MUST be an array of SHA-256
+    // MUST be an array of SHA-256. userData.phones (the Purchase, 2026-12-27):
+    // every number the customer has with us, distinct after hashing, at most
+    // MAX_PHONES; otherwise the one userData.phone.
+    const ph = phoneHashes(userData);
+    if (ph.length) user_data.ph = ph;
 
     // Name: split into first/last for higher EMQ
     const { first: fnRaw, last: flnRaw } = splitName(userData.firstName);
@@ -476,5 +493,5 @@ function sendMessagingPurchase({ ids, purchaseId, value, eventTime }, env = proc
   return sendMessagingEvent({ eventName: 'Purchase', eventId: `purchase_msg_${purchaseId}`, ids, value, eventTime }, env);
 }
 
-module.exports = { sendMetaEvent, bulkSyncHistoricalLeads, hashPhone, leadEventId, API_VERSION,
+module.exports = { sendMetaEvent, bulkSyncHistoricalLeads, hashPhone, phoneHashes, MAX_PHONES, leadEventId, API_VERSION,
   buildMessagingPurchase, sendMessagingPurchase, buildMessagingEvent, sendMessagingEvent, MSG_EVENTS, msgConfig, msgMode };
