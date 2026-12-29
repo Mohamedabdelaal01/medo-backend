@@ -222,6 +222,7 @@ function cairoHHMM(d) { const p = cairoParts(d); return `${p.hour}:${p.minute}`;
 // people not events, walk-ins never a chat step (services/honestNumbers.js).
 const honest = require('./services/honestNumbers')({ cairoDay, cairoDayBoundsSql, sqlUtcToDate, normalizeBranch });
 const salesSummaryLog = require('./services/salesSummary');
+const { requireFeedKey, readFeed } = require('./services/customerServiceFeed');
 // The moment a sale was TYPED (2026-11-25): a contract's date (created_at) can
 // be corrected by its branch manager / the admin; recorded_at keeps the typing
 // moment then (NULL = never re-dated → created_at). Analytics and the reception
@@ -9694,6 +9695,14 @@ app.get('/api/admin/ad-funnel', requireAuth, requireRole('admin'), (req, res) =>
     ...current,
     cost: null,      // ad spend is not connected yet
   });
+});
+
+// ── Customer service (owner, 2026-12-29) ─────────────────────────────────────
+// The after-sales system reads customers, visits and contracts here. Read only,
+// no amounts, its own key (services/customerServiceFeed.js).
+app.get('/api/customer-service/feed', requireFeedKey, (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  return res.json(readFeed(getLiveDb(), { cairoDay, sqlUtcToDate, normalizeBranch }));
 });
 
 app.get('/health', (req, res) => {
